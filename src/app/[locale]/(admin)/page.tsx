@@ -398,36 +398,63 @@ function capabilityRows(
   });
 }
 
-function pipeRows(firstRow: number, lastRow: number) {
+function pipeRows(
+  firstRow: number,
+  lastRow: number,
+  equipmentRecords: EquipmentRecord[],
+) {
   const pipeCells = summary.pipeCells;
-  if (pipeCells) {
+  const savedPipeRows: CellValue[][] = equipmentRecords
+    .filter((record) => record.sheet === "PipaIrigasi")
+    .map((record) => {
+      const grades = ["Good", "Average", "Poor", "Reject"].map(
+        (field) => record.fields[field] ?? "",
+      );
+      const total = grades.reduce(
+        (sum, value) => sum + (Number(value) || 0),
+        0,
+      );
+
+      return [
+        record.area,
+        record.fields["Jenis Pipa"] ?? record.code,
+        record.fields.UoM ?? record.group,
+        ...grades,
+        total,
+      ];
+    });
+
+  if (pipeCells || savedPipeRows.length > 0) {
     const cellValue = (address: string): CellValue =>
-      pipeCells[address] ?? "";
+      pipeCells?.[address] ?? "";
     const sourceRowNumbers = Array.from(
       new Set(
-        Object.keys(pipeCells)
+        Object.keys(pipeCells ?? {})
           .map((address) => address.match(/^[A-H](\d+)$/))
           .filter((match): match is RegExpMatchArray => match !== null)
           .map((match) => Number(match[1]))
           .filter((row) => row >= 2),
       ),
     ).sort((left, right) => left - right);
-    const uploadedRows = sourceRowNumbers
-      .filter(
-        (row) =>
-          String(cellValue(`A${row}`)).trim() &&
-          String(cellValue(`B${row}`)).trim(),
-      )
-      .map((row) => [
-        cellValue(`A${row}`),
-        cellValue(`B${row}`),
-        cellValue(`C${row}`),
-        cellValue(`D${row}`),
-        cellValue(`E${row}`),
-        cellValue(`F${row}`),
-        cellValue(`G${row}`),
-        cellValue(`H${row}`),
-      ]);
+    const uploadedRows =
+      savedPipeRows.length > 0
+        ? savedPipeRows
+        : sourceRowNumbers
+            .filter(
+              (row) =>
+                String(cellValue(`A${row}`)).trim() &&
+                String(cellValue(`B${row}`)).trim(),
+            )
+            .map((row) => [
+              cellValue(`A${row}`),
+              cellValue(`B${row}`),
+              cellValue(`C${row}`),
+              cellValue(`D${row}`),
+              cellValue(`E${row}`),
+              cellValue(`F${row}`),
+              cellValue(`G${row}`),
+              cellValue(`H${row}`),
+            ]);
 
     if (firstRow === 39 && lastRow === 47) {
       return uploadedRows;
@@ -3765,10 +3792,12 @@ export default function DashboardPage() {
   const totalPipeRows = pipeRows(
     50,
     53,
+    visibleEquipmentRecords,
   );
   const areaPipeRows = pipeRows(
     39,
     47,
+    visibleEquipmentRecords,
   );
   const pipeChartGroups = [
     ...["Lakop", "Kijung", "Divisi 2"].map((area) => ({

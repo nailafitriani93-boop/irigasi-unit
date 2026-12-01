@@ -25,7 +25,7 @@ type EquipmentFormMode = "view" | "edit" | "create";
 
 type EquipmentHistory = {
   id: string;
-  type: "Engine" | "Irrigator";
+  type: "Engine" | "Irrigator" | "Pipa";
   code: string;
   area: string;
   action: "added" | "updated";
@@ -118,7 +118,9 @@ function isEquipmentHistory(value: unknown): value is EquipmentHistory {
   const entry = value as Record<string, unknown>;
   return (
     typeof entry.id === "string" &&
-    (entry.type === "Engine" || entry.type === "Irrigator") &&
+    (entry.type === "Engine" ||
+      entry.type === "Irrigator" ||
+      entry.type === "Pipa") &&
     typeof entry.code === "string" &&
     typeof entry.area === "string" &&
     (entry.action === "added" || entry.action === "updated") &&
@@ -292,6 +294,31 @@ function toEquipmentRecord(
   };
 }
 
+function normalizePipeFields(fields: Record<string, string | undefined>) {
+  const good = fields.Good ?? fields["Good (D)"] ?? "0";
+  const average = fields.Average ?? fields["Average (E)"] ?? "0";
+  const poor = fields.Poor ?? fields["Poor (F)"] ?? "0";
+  const reject = fields.Reject ?? fields["Reject (G)"] ?? "0";
+  const count = (value: string) => {
+    const parsedValue = Number(value.replace(/,/g, "").trim());
+    return Number.isFinite(parsedValue) ? parsedValue : 0;
+  };
+  const goodCount = count(good);
+  const averageCount = count(average);
+
+  return {
+    ...fields,
+    Good: good,
+    Average: average,
+    Poor: poor,
+    Reject: reject,
+    "Grand Total": String(
+      goodCount + averageCount + count(poor) + count(reject),
+    ),
+    "Good-Average": String(goodCount + averageCount),
+  };
+}
+
 function UnitDropdown({
   value,
   options,
@@ -461,7 +488,13 @@ export default function MasterUnitTable() {
       if (!Array.isArray(result) || !result.every(isEquipmentRecord)) {
         throw new Error(t("loadError"));
       }
-      setRecords(result);
+      setRecords(
+        result.map((record) =>
+          record.sheet === "PipaIrigasi"
+            ? { ...record, fields: normalizePipeFields(record.fields) }
+            : record,
+        ),
+      );
       setCanDeleteRecords(
         response.headers.get("x-can-delete-equipment") === "true",
       );
@@ -539,10 +572,18 @@ export default function MasterUnitTable() {
     [normalizedSearch, records, status],
   );
   const filteredRecords = useMemo(
-    () =>
-      matchingRecords.filter(
+    () => {
+      const results = matchingRecords.filter(
         (record) => sheetFilter === "all" || record.sheet === sheetFilter,
-      ),
+      );
+      if (
+        sheetFilter === "EngineIrigasi" ||
+        sheetFilter === "IrigatorIrigasi"
+      ) {
+        results.sort((first, second) => first.code.localeCompare(second.code));
+      }
+      return results;
+    },
     [matchingRecords, sheetFilter],
   );
   const exportRecords = useMemo(
@@ -630,10 +671,14 @@ export default function MasterUnitTable() {
 
   const saveRecord = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    const recordFields =
+      activeSheet === "PipaIrigasi"
+        ? normalizePipeFields(draftFields)
+        : draftFields;
     const record = toEquipmentRecord(
       activeSheet,
       activeRecord?.row ?? 1,
-      draftFields,
+      recordFields,
     );
     if (!record.code.trim() && activeSheet !== "PipaIrigasi") {
       setFormError(t("requiredCode"));
@@ -792,6 +837,34 @@ export default function MasterUnitTable() {
     ["Poor", draftFields.Poor === undefined ? "Poor (F)" : "Poor"],
     ["Reject", draftFields.Reject === undefined ? "Reject (G)" : "Reject"],
   ] as const;
+  const engineFieldOrder = [
+    "Kode Engine",
+    "Tipe Engine",
+    "Area",
+    "Sumber Air",
+    "Kondisi Engine",
+    "Grade",
+    "Kalibrasi",
+    "Kapasitas Tanki",
+    "Tahun Perolehan",
+    "HM",
+    "RPM",
+    "Ampere/Charge",
+    "Thermal indicator",
+    "Keterangan",
+  ];
+  const irrigatorFieldOrder = [
+    "Kode Irigator",
+    "Tipe Irigator",
+    "Area",
+    "Kondisi Irigator",
+    "Grade",
+    "Tahun Perolehan",
+    "Panjang PE",
+    "Kecepatan Maksimal",
+    "Presure gauge",
+    "Speed controller",
+  ];
   const formFields =
     activeRecord?.sheet === "PipaIrigasi"
       ? pipeEditableFields.map(([label, key]) => [
@@ -803,7 +876,21 @@ export default function MasterUnitTable() {
           field,
           value,
           field,
-        ] as const);
+        ] as const).sort(([firstField], [secondField]) => {
+          const fieldOrder =
+            activeSheet === "EngineIrigasi"
+              ? engineFieldOrder
+              : activeSheet === "IrigatorIrigasi"
+                ? irrigatorFieldOrder
+                : null;
+          if (!fieldOrder) return 0;
+          const firstIndex = fieldOrder.indexOf(firstField.trim());
+          const secondIndex = fieldOrder.indexOf(secondField.trim());
+          return (
+            (firstIndex < 0 ? engineFieldOrder.length : firstIndex) -
+            (secondIndex < 0 ? engineFieldOrder.length : secondIndex)
+          );
+        });
   const selectedSheet = activeSheet;
   const sheetLabel =
     selectedSheet === "EngineIrigasi"
@@ -1277,10 +1364,30 @@ export default function MasterUnitTable() {
                             ["Area", record.fields.Area],
                             ["Jenis Pipa", record.fields["Jenis Pipa"]],
                             ["UoM", record.fields.UoM],
-                            ["Good", record.fields.Good],
-                            ["Average", record.fields.Average],
-                            ["Poor", record.fields.Poor],
-                            ["Reject", record.fields.Reject],
+                            [
+                              "Good",
+                              formatNumberWithThousandsSeparator(
+                                record.fields.Good,
+                              ),
+                            ],
+                            [
+                              "Average",
+                              formatNumberWithThousandsSeparator(
+                                record.fields.Average,
+                              ),
+                            ],
+                            [
+                              "Poor",
+                              formatNumberWithThousandsSeparator(
+                                record.fields.Poor,
+                              ),
+                            ],
+                            [
+                              "Reject",
+                              formatNumberWithThousandsSeparator(
+                                record.fields.Reject,
+                              ),
+                            ],
                             [
                               "Grand Total",
                               formatNumberWithThousandsSeparator(
@@ -1351,7 +1458,11 @@ export default function MasterUnitTable() {
                       <th
                         key={`${header}-${index}`}
                         scope="col"
-                        className={`sticky top-0 z-10 bg-gray-50 text-start font-semibold dark:bg-gray-800 ${
+                        className={`sticky top-0 z-10 bg-gray-50 font-semibold dark:bg-gray-800 ${
+                          isSpecificSheetView || isPipeView
+                            ? "text-center"
+                            : "text-start"
+                        } ${
                           isSpecificSheetView || isPipeView
                             ? "whitespace-normal break-words px-1.5 py-2 text-[9px] leading-tight"
                             : "px-5 py-3"
@@ -1370,45 +1481,45 @@ export default function MasterUnitTable() {
                     >
                       {isEngineView ? (
                       <>
-                        <td className="break-words px-1.5 py-2 text-gray-700 dark:text-gray-300">{record.fields["Tipe Engine"] || "-"}</td>
-                        <td className="break-words px-1.5 py-2 font-semibold text-gray-900 dark:text-white">{record.code || "-"}</td>
-                        <td className="break-words px-1.5 py-2 text-gray-600 dark:text-gray-300">{record.fields["Tahun Perolehan"] || "-"}</td>
-                        <td className="break-words px-1.5 py-2 text-gray-600 dark:text-gray-300">{record.fields["Sumber Air"] || "-"}</td>
-                        <td className="break-words px-1.5 py-2 text-gray-600 dark:text-gray-300">{record.area || "-"}</td>
-                        <td className="break-words px-1.5 py-2">
+                        <td className="break-words px-1.5 py-2 text-center text-gray-700 dark:text-gray-300">{record.fields["Tipe Engine"] || "-"}</td>
+                        <td className="break-words px-1.5 py-2 text-center font-semibold text-gray-900 dark:text-white">{record.code || "-"}</td>
+                        <td className="break-words px-1.5 py-2 text-center text-gray-600 dark:text-gray-300">{record.fields["Tahun Perolehan"] || "-"}</td>
+                        <td className="break-words px-1.5 py-2 text-center text-gray-600 dark:text-gray-300">{record.fields["Sumber Air"] || "-"}</td>
+                        <td className="break-words px-1.5 py-2 text-center text-gray-600 dark:text-gray-300">{record.area || "-"}</td>
+                        <td className="break-words px-1.5 py-2 text-center">
                           <span className={`inline-flex max-w-full rounded-full px-1.5 py-0.5 text-[9px] font-medium ${getStatusClassName(record.status)}`}>
                             {record.status || "-"}
                           </span>
                         </td>
-                        <td className="break-words px-1.5 py-2 text-gray-600 dark:text-gray-300">{record.fields.Kalibrasi || "-"}</td>
-                        <td className="break-words px-1.5 py-2 text-gray-600 dark:text-gray-300">{formatTankCapacity(record.fields["Kapasitas Tanki"]) || "-"}</td>
-                        <td className="break-words px-1.5 py-2 text-gray-600 dark:text-gray-300">{record.fields.Grade || "-"}</td>
+                        <td className="break-words px-1.5 py-2 text-center text-gray-600 dark:text-gray-300">{record.fields.Kalibrasi || "-"}</td>
+                        <td className="break-words px-1.5 py-2 text-end text-gray-600 dark:text-gray-300">{formatTankCapacity(record.fields["Kapasitas Tanki"]) || "-"}</td>
+                        <td className="break-words px-1.5 py-2 text-center text-gray-600 dark:text-gray-300">{record.fields.Grade || "-"}</td>
                       </>
                       ) : isIrrigatorView ? (
                       <>
-                        <td className="break-words px-1.5 py-2 text-gray-700 dark:text-gray-300">{record.fields["Tipe Irigator"] || "-"}</td>
-                        <td className="break-words px-1.5 py-2 font-semibold text-gray-900 dark:text-white">{record.code || "-"}</td>
-                        <td className="break-words px-1.5 py-2 text-gray-600 dark:text-gray-300">{record.fields["Tahun Perolehan"] || "-"}</td>
-                        <td className="break-words px-1.5 py-2 text-gray-600 dark:text-gray-300">{record.area || "-"}</td>
-                        <td className="break-words px-1.5 py-2">
+                        <td className="break-words px-1.5 py-2 text-center text-gray-700 dark:text-gray-300">{record.fields["Tipe Irigator"] || "-"}</td>
+                        <td className="break-words px-1.5 py-2 text-center font-semibold text-gray-900 dark:text-white">{record.code || "-"}</td>
+                        <td className="break-words px-1.5 py-2 text-center text-gray-600 dark:text-gray-300">{record.fields["Tahun Perolehan"] || "-"}</td>
+                        <td className="break-words px-1.5 py-2 text-center text-gray-600 dark:text-gray-300">{record.area || "-"}</td>
+                        <td className="break-words px-1.5 py-2 text-center">
                           <span className={`inline-flex max-w-full rounded-full px-1.5 py-0.5 text-[9px] font-medium ${getStatusClassName(record.status)}`}>
                             {record.status || "-"}
                           </span>
                         </td>
-                        <td className="break-words px-1.5 py-2 text-gray-600 dark:text-gray-300">{formatNumberWithThousandsSeparator(record.fields["Panjang PE"]) || "-"}</td>
-                        <td className="break-words px-1.5 py-2 text-gray-600 dark:text-gray-300">{record.fields.Grade || "-"}</td>
+                        <td className="break-words px-1.5 py-2 text-end text-gray-600 dark:text-gray-300">{formatNumberWithThousandsSeparator(record.fields["Panjang PE"]) || "-"}</td>
+                        <td className="break-words px-1.5 py-2 text-center text-gray-600 dark:text-gray-300">{record.fields.Grade || "-"}</td>
                       </>
                       ) : isPipeView ? (
                       <>
-                        <td className="break-words px-2 py-3 text-start text-gray-600 dark:text-gray-300">{record.fields.Area || "-"}</td>
-                        <td className="break-words px-2 py-3 text-start font-semibold text-gray-900 dark:text-white">{record.fields["Jenis Pipa"] || "-"}</td>
-                        <td className="break-words px-2 py-3 text-start text-gray-600 dark:text-gray-300">{record.fields.UoM || "-"}</td>
-                        <td className="break-words px-2 py-3 text-start text-gray-600 dark:text-gray-300">{record.fields.Good || "-"}</td>
-                        <td className="break-words px-2 py-3 text-start text-gray-600 dark:text-gray-300">{record.fields.Average || "-"}</td>
-                        <td className="break-words px-2 py-3 text-start text-gray-600 dark:text-gray-300">{record.fields.Poor || "-"}</td>
-                        <td className="break-words px-2 py-3 text-start text-gray-600 dark:text-gray-300">{record.fields.Reject || "-"}</td>
-                        <td className="break-words px-2 py-3 text-start text-gray-600 dark:text-gray-300">{formatNumberWithThousandsSeparator(record.fields["Grand Total"]) || "-"}</td>
-                        <td className="break-words px-2 py-3 text-start text-gray-600 dark:text-gray-300">{formatNumberWithThousandsSeparator(record.fields["Good-Average"]) || "-"}</td>
+                        <td className="break-words px-2 py-3 text-center text-gray-600 dark:text-gray-300">{record.fields.Area || "-"}</td>
+                        <td className="break-words px-2 py-3 text-center font-semibold text-gray-900 dark:text-white">{record.fields["Jenis Pipa"] || "-"}</td>
+                        <td className="break-words px-2 py-3 text-center text-gray-600 dark:text-gray-300">{record.fields.UoM || "-"}</td>
+                        <td className="break-words px-2 py-3 text-end text-gray-600 dark:text-gray-300">{formatNumberWithThousandsSeparator(record.fields.Good) || "-"}</td>
+                        <td className="break-words px-2 py-3 text-end text-gray-600 dark:text-gray-300">{formatNumberWithThousandsSeparator(record.fields.Average) || "-"}</td>
+                        <td className="break-words px-2 py-3 text-end text-gray-600 dark:text-gray-300">{formatNumberWithThousandsSeparator(record.fields.Poor) || "-"}</td>
+                        <td className="break-words px-2 py-3 text-end text-gray-600 dark:text-gray-300">{formatNumberWithThousandsSeparator(record.fields.Reject) || "-"}</td>
+                        <td className="break-words px-2 py-3 text-end text-gray-600 dark:text-gray-300">{formatNumberWithThousandsSeparator(record.fields["Grand Total"]) || "-"}</td>
+                        <td className="break-words px-2 py-3 text-end text-gray-600 dark:text-gray-300">{formatNumberWithThousandsSeparator(record.fields["Good-Average"]) || "-"}</td>
                       </>
                       ) : (
                       <>
@@ -1428,7 +1539,7 @@ export default function MasterUnitTable() {
                         <td className="break-words px-5 py-4 text-gray-600 dark:text-gray-300">{record.note || "-"}</td>
                       </>
                       )}
-                      <td className={isSpecificSheetView || isPipeView ? "px-1.5 py-2 text-start" : "px-5 py-4 text-start"}>
+                      <td className={isSpecificSheetView || isPipeView ? "px-1.5 py-2 text-center" : "px-5 py-4 text-start"}>
                         <button
                           type="button"
                           onClick={() => openDetails(record)}

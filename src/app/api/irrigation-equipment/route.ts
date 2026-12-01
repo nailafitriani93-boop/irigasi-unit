@@ -665,20 +665,23 @@ export async function PUT(request: Request) {
 
       try {
         await client.query("BEGIN");
-        const stored = await client.query<{ area: string }>(
+        const stored = await client.query<{
+          area: string;
+          fields: Record<string, string | undefined>;
+        }>(
           `
-            SELECT area
+            SELECT area, fields
             FROM public.irrigation_equipment
             WHERE sheet = 'PipaIrigasi' AND row_number = $1
             FOR UPDATE
           `,
           [record.row],
         );
+        const datasetRecord = pipeRecordsFromWorkbook(
+          snapshot?.workbook_data ?? {},
+        ).find((pipeRecord) => pipeRecord.row === record.row);
         const existingArea =
-          stored.rows[0]?.area ??
-          pipeRecordsFromWorkbook(snapshot?.workbook_data ?? {}).find(
-            (pipeRecord) => pipeRecord.row === record.row,
-          )?.area;
+          stored.rows[0]?.area ?? datasetRecord?.area;
 
         if (!existingArea) {
           await client.query("ROLLBACK");
@@ -695,6 +698,19 @@ export async function PUT(request: Request) {
           );
         }
 
+        const existingFields = stored.rows[0]?.fields ?? datasetRecord?.fields;
+        const changedFields = Array.from(
+          new Set([
+            ...Object.keys(existingFields ?? {}),
+            ...Object.keys(record.fields),
+          ]),
+        )
+          .filter(
+            (field) =>
+              (existingFields?.[field] ?? "") !==
+              (record.fields[field] ?? ""),
+          )
+          .map((field) => field.trim());
         const saved = await savePipeRecord(client, record, access.areaScope);
 
         if (!saved) {
@@ -702,6 +718,15 @@ export async function PUT(request: Request) {
           return NextResponse.json(
             { error: "Data Pipa tidak ditemukan atau di luar cakupan area akun." },
             { status: 404 },
+          );
+        }
+        if (changedFields.length > 0) {
+          await recordEquipmentHistory(
+            client,
+            record,
+            "updated",
+            access.session.name,
+            changedFields,
           );
         }
 
