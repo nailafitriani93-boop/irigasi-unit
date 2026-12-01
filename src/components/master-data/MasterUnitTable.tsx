@@ -7,22 +7,38 @@ import {
   ChevronDown,
   Cog,
   Database,
+  Download,
   Droplets,
+  History,
   Plus,
   Search,
+  Trash2,
 } from "lucide-react";
 import { Modal } from "@/components/ui/modal";
 import type { AreaScope } from "@/data/userData";
+import { createXlsxWorkbook, type ExcelCell } from "@/data/xlsxExport";
 import type { EquipmentRecord } from "@/lib/irrigationEquipment";
 import { useClickOutside } from "@/hooks/useClickOutside";
 
 type EquipmentSheet = "EngineIrigasi" | "IrigatorIrigasi" | "PipaIrigasi";
 type EquipmentFormMode = "view" | "edit" | "create";
 
+type EquipmentHistory = {
+  id: string;
+  type: "Engine" | "Irrigator";
+  code: string;
+  area: string;
+  action: "added" | "updated";
+  changedFields: string[];
+  editedBy: string;
+  editedAt: string;
+};
+
 const STATUS_OPTIONS = ["Ready", "Perbaikan", "Dipinjam", "FADA"];
 const AREA_OPTIONS = ["Lakop", "Kijung", "Divisi 2"];
 const NORMALITY_OPTIONS = ["Normal", "Tidak Normal"];
 const IRRIGATOR_NORMALITY_OPTIONS = ["Normal", "Tidak"];
+const AMPERE_CHARGE_OPTIONS = ["Normal", "Rusak", "Tidak Ada"];
 const GRADE_OPTIONS = ["Good", "Average", "Poor"];
 const WATER_SOURCE_OPTIONS = ["Deep Well", "Reservoir"];
 
@@ -86,12 +102,60 @@ function isEquipmentRecord(value: unknown): value is EquipmentRecord {
     !Array.isArray(record.fields) &&
     Object.values(record.fields).every(
       (field) => typeof field === "string" || field === undefined,
-    )
+    ) &&
+    (record.lastEditedAt === undefined ||
+      typeof record.lastEditedAt === "string") &&
+    (record.lastEditedBy === undefined ||
+      typeof record.lastEditedBy === "string") &&
+    (record.lastEditedFields === undefined ||
+      (Array.isArray(record.lastEditedFields) &&
+        record.lastEditedFields.every((field) => typeof field === "string")))
+  );
+}
+
+function isEquipmentHistory(value: unknown): value is EquipmentHistory {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const entry = value as Record<string, unknown>;
+  return (
+    typeof entry.id === "string" &&
+    (entry.type === "Engine" || entry.type === "Irrigator") &&
+    typeof entry.code === "string" &&
+    typeof entry.area === "string" &&
+    (entry.action === "added" || entry.action === "updated") &&
+    Array.isArray(entry.changedFields) &&
+    entry.changedFields.every((field) => typeof field === "string") &&
+    typeof entry.editedBy === "string" &&
+    typeof entry.editedAt === "string"
   );
 }
 
 function isAreaScope(value: string | null): value is AreaScope {
   return value === "PG1" || (value !== null && AREA_OPTIONS.includes(value));
+}
+
+function matchesSearchAndStatus(
+  record: EquipmentRecord,
+  normalizedSearch: string,
+  status: string,
+) {
+  const matchesStatus =
+    status === "all" ||
+    record.status.toLowerCase() === status.toLowerCase();
+  const searchableValues = [
+    record.code,
+    record.type,
+    record.group,
+    record.area,
+    record.status,
+    record.note,
+    ...Object.values(record.fields),
+  ];
+  const matchesSearch =
+    !normalizedSearch ||
+    searchableValues.some((value) =>
+      value?.toLowerCase().includes(normalizedSearch),
+    );
+  return matchesStatus && matchesSearch;
 }
 
 function getSheet(record: EquipmentRecord): EquipmentSheet | null {
@@ -102,14 +166,6 @@ function getSheet(record: EquipmentRecord): EquipmentSheet | null {
     : null;
 }
 
-function getFieldValue(record: EquipmentRecord | undefined, fieldName: string) {
-  return (
-    Object.entries(record?.fields ?? {}).find(
-      ([field]) => field.trim() === fieldName,
-    )?.[1] ?? ""
-  );
-}
-
 function normalizeTankCapacity(value: string | undefined) {
   if (!value) return "";
 
@@ -117,6 +173,64 @@ function normalizeTankCapacity(value: string | undefined) {
   return Number.isFinite(numericValue)
     ? String(Math.round(numericValue))
     : value.replace(/,/g, "");
+}
+
+function formatNumberWithThousandsSeparator(value: string | undefined) {
+  if (!value) return "";
+
+  const normalizedValue = value.replace(/,/g, "");
+  const numberParts = normalizedValue.match(/^(-?\d+)(\.\d*)?$/);
+  if (!numberParts) return value;
+
+  return `${numberParts[1].replace(/\B(?=(\d{3})+(?!\d))/g, ",")}${numberParts[2] ?? ""}`;
+}
+
+function excelNumberCell(
+  value: string | undefined,
+  thousandsSeparated = false,
+): ExcelCell {
+  if (!value) return "-";
+  const normalizedValue = value.replace(/,/g, "").trim();
+  const numericValue = Number(normalizedValue);
+  if (!normalizedValue || !Number.isFinite(numericValue)) return value;
+  return thousandsSeparated
+    ? { value: numericValue, numberFormat: "thousands" }
+    : numericValue;
+}
+
+function excelPlainCell(value: string | undefined): ExcelCell {
+  if (!value) return "-";
+  const normalizedValue = value.trim();
+  const numericValue = Number(normalizedValue);
+  return normalizedValue &&
+    Number.isFinite(numericValue) &&
+    String(numericValue) === normalizedValue
+    ? numericValue
+    : value;
+}
+
+function formatTankCapacity(value: string | undefined) {
+  return formatNumberWithThousandsSeparator(normalizeTankCapacity(value));
+}
+
+function formatUpdateDate(value: string) {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return value;
+
+  return new Intl.DateTimeFormat("id-ID", {
+    dateStyle: "medium",
+    timeZone: "Asia/Jakarta",
+  }).format(date);
+}
+
+function formatUpdateTime(value: string) {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return value;
+
+  return new Intl.DateTimeFormat("id-ID", {
+    timeStyle: "short",
+    timeZone: "Asia/Jakarta",
+  }).format(date);
 }
 
 function getStatusClassName(status: string) {
@@ -187,6 +301,8 @@ function UnitDropdown({
   ariaLabel,
   searchable = false,
   searchPlaceholder,
+  scrollOptions = true,
+  optionTextClassName = "text-sm",
   onChange,
 }: {
   value: string;
@@ -197,6 +313,8 @@ function UnitDropdown({
   ariaLabel: string;
   searchable?: boolean;
   searchPlaceholder?: string;
+  scrollOptions?: boolean;
+  optionTextClassName?: string;
   onChange: (value: string) => void;
 }) {
   const [isOpen, setIsOpen] = useState(false);
@@ -257,7 +375,7 @@ function UnitDropdown({
             id={listboxId}
             role="listbox"
             aria-label={ariaLabel}
-            className="max-h-32 overflow-y-auto"
+            className={scrollOptions ? "max-h-32 overflow-y-auto" : ""}
           >
             {filteredOptions.length > 0 ? (
               filteredOptions.map((option) => (
@@ -271,7 +389,7 @@ function UnitDropdown({
                     setSearch("");
                     setIsOpen(false);
                   }}
-                  className="flex h-8 w-full items-center rounded-md px-3 text-start text-sm text-gray-800 hover:bg-success-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-success-600 dark:text-gray-200 dark:hover:bg-gray-800"
+                  className={`flex h-8 w-full items-center rounded-md px-3 text-start ${optionTextClassName} text-gray-800 hover:bg-success-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-success-600 dark:text-gray-200 dark:hover:bg-gray-800`}
                 >
                   <span className="truncate">{option.label}</span>
                 </button>
@@ -293,22 +411,37 @@ function UnitDropdown({
 export default function MasterUnitTable() {
   const t = useTranslations("masterUnit");
   const [records, setRecords] = useState<EquipmentRecord[]>([]);
+  const [history, setHistory] = useState<EquipmentHistory[]>([]);
   const [areaScope, setAreaScope] = useState<AreaScope | null>(null);
   const [search, setSearch] = useState("");
   const [status, setStatus] = useState("all");
   const [sheetFilter, setSheetFilter] =
     useState<EquipmentSheet | "all">("EngineIrigasi");
+  const [exportSheetFilter, setExportSheetFilter] =
+    useState<EquipmentSheet | "all">("all");
   const [isLoading, setIsLoading] = useState(true);
+  const [isLoadingHistory, setIsLoadingHistory] = useState(true);
   const [error, setError] = useState("");
+  const [historyError, setHistoryError] = useState("");
   const [activeRecord, setActiveRecord] = useState<EquipmentRecord | null>(null);
   const [activeSheet, setActiveSheet] =
     useState<EquipmentSheet>("EngineIrigasi");
+  const [canDeleteRecords, setCanDeleteRecords] = useState(false);
   const [draftFields, setDraftFields] = useState<
     Record<string, string | undefined>
   >({});
   const [formMode, setFormMode] = useState<EquipmentFormMode>("view");
   const [isSaving, setIsSaving] = useState(false);
+  const [isDeleting, setIsDeleting] = useState(false);
   const [formError, setFormError] = useState("");
+  const [successMessage, setSuccessMessage] = useState("");
+  const [exportError, setExportError] = useState("");
+
+  useEffect(() => {
+    if (!successMessage) return;
+    const timeout = window.setTimeout(() => setSuccessMessage(""), 3000);
+    return () => window.clearTimeout(timeout);
+  }, [successMessage]);
 
   const loadRecords = useCallback(async () => {
     setIsLoading(true);
@@ -329,6 +462,9 @@ export default function MasterUnitTable() {
         throw new Error(t("loadError"));
       }
       setRecords(result);
+      setCanDeleteRecords(
+        response.headers.get("x-can-delete-equipment") === "true",
+      );
       const responseAreaScope = response.headers.get("x-area-scope");
       setAreaScope(
         isAreaScope(responseAreaScope) ? responseAreaScope : null,
@@ -341,9 +477,49 @@ export default function MasterUnitTable() {
     }
   }, [t]);
 
+  const loadHistory = useCallback(async () => {
+    setIsLoadingHistory(true);
+    try {
+      const response = await fetch("/api/irrigation-equipment/history", {
+        cache: "no-store",
+      });
+      const result: unknown = await response.json();
+      if (!response.ok) {
+        throw new Error(
+          result && typeof result === "object" && "error" in result &&
+            typeof result.error === "string"
+            ? result.error
+            : t("historyError"),
+        );
+      }
+      if (!Array.isArray(result) || !result.every(isEquipmentHistory)) {
+        throw new Error(t("historyError"));
+      }
+      setHistory(result);
+      setHistoryError("");
+    } catch (loadError) {
+      console.error("Gagal memuat riwayat perubahan unit:", loadError);
+      setHistoryError(
+        loadError instanceof Error ? loadError.message : t("historyError"),
+      );
+    } finally {
+      setIsLoadingHistory(false);
+    }
+  }, [t]);
+
   useEffect(() => {
     void loadRecords();
   }, [loadRecords]);
+
+  useEffect(() => {
+    void loadHistory();
+    window.addEventListener("focus", loadHistory);
+    const refreshInterval = window.setInterval(loadHistory, 60_000);
+    return () => {
+      window.removeEventListener("focus", loadHistory);
+      window.clearInterval(refreshInterval);
+    };
+  }, [loadHistory]);
 
   useEffect(() => {
     if (formMode === "create" && areaScope && areaScope !== "PG1") {
@@ -354,59 +530,43 @@ export default function MasterUnitTable() {
     }
   }, [areaScope, formMode]);
 
-  const filteredRecords = useMemo(() => {
-    const normalizedSearch = search.trim().toLowerCase();
-    return records.filter((record) => {
-      const matchesSheet = sheetFilter === "all" || record.sheet === sheetFilter;
-      const matchesStatus =
-        status === "all" ||
-        record.status.toLowerCase() === status.toLowerCase();
-      const searchableValues = [
-        record.code,
-        record.type,
-        record.group,
-        record.area,
-        record.status,
-        record.note,
-        ...Object.values(record.fields),
-      ];
-      const matchesSearch =
-        !normalizedSearch ||
-        searchableValues.some((value) =>
-          value?.toLowerCase().includes(normalizedSearch),
-        );
-      return matchesSheet && matchesStatus && matchesSearch;
-    });
-  }, [records, search, sheetFilter, status]);
-  const engineCodeOptions = useMemo(
+  const normalizedSearch = search.trim().toLowerCase();
+  const matchingRecords = useMemo(
     () =>
-      Array.from(
-        new Set(
-          records
-            .filter(
-              (record) =>
-                record.sheet === "EngineIrigasi" && record.type === "Engine",
-            )
-            .map((record) => record.code.trim())
-            .filter(Boolean),
-        ),
-      ).sort((left, right) => left.localeCompare(right)),
-    [records],
+      records.filter((record) =>
+        matchesSearchAndStatus(record, normalizedSearch, status),
+      ),
+    [normalizedSearch, records, status],
   );
-  const irrigatorCodeOptions = useMemo(
+  const filteredRecords = useMemo(
     () =>
-      Array.from(
-        new Set(
-          records
-            .filter(
-              (record) =>
-                record.sheet === "IrigatorIrigasi" &&
-                record.type === "Irrigator",
-            )
-            .map((record) => record.code.trim())
-            .filter(Boolean),
-        ),
-      ).sort((left, right) => left.localeCompare(right)),
+      matchingRecords.filter(
+        (record) => sheetFilter === "all" || record.sheet === sheetFilter,
+      ),
+    [matchingRecords, sheetFilter],
+  );
+  const exportRecords = useMemo(
+    () =>
+      matchingRecords.filter(
+        (record) =>
+          exportSheetFilter === "all" ||
+          record.sheet === exportSheetFilter,
+      ),
+    [exportSheetFilter, matchingRecords],
+  );
+  const latestUpdatedRecord = useMemo(
+    () =>
+      records.reduce<EquipmentRecord | null>((latest, record) => {
+        if (!record.lastEditedAt) return latest;
+        if (
+          !latest?.lastEditedAt ||
+          new Date(record.lastEditedAt).getTime() >
+            new Date(latest.lastEditedAt).getTime()
+        ) {
+          return record;
+        }
+        return latest;
+      }, null),
     [records],
   );
   const availableAreaOptions =
@@ -420,7 +580,7 @@ export default function MasterUnitTable() {
   });
 
   const closeForm = () => {
-    if (isSaving) return;
+    if (isSaving || isDeleting) return;
     setActiveRecord(null);
     setFormMode("view");
     setFormError("");
@@ -429,10 +589,19 @@ export default function MasterUnitTable() {
   const openDetails = (record: EquipmentRecord) => {
     const sheet = getSheet(record);
     if (!sheet) return;
+    setSuccessMessage("");
     setActiveRecord(record);
     setActiveSheet(sheet);
     setDraftFields({
       ...record.fields,
+      ...(sheet === "EngineIrigasi"
+        ? { "Kode Engine": record.code }
+        : sheet === "IrigatorIrigasi"
+          ? { "Kode Irigator": record.code }
+          : {}),
+      ...(sheet === "EngineIrigasi" || sheet === "IrigatorIrigasi"
+        ? { Area: record.area }
+        : {}),
       ...(sheet === "EngineIrigasi"
         ? {
             "Kapasitas Tanki": normalizeTankCapacity(
@@ -446,6 +615,7 @@ export default function MasterUnitTable() {
   };
 
   const openCreate = () => {
+    setSuccessMessage("");
     setActiveRecord(null);
     setActiveSheet("EngineIrigasi");
     setDraftFields(createDraftFields("EngineIrigasi"));
@@ -499,16 +669,117 @@ export default function MasterUnitTable() {
         throw new Error(t("saveError"));
       }
 
-      await loadRecords();
+      setRecords((previousRecords) =>
+        [
+          ...previousRecords.filter(
+            (previousRecord) =>
+              previousRecord.sheet !== result.sheet ||
+              previousRecord.row !== result.row,
+          ),
+          result,
+        ].sort(
+          (first, second) =>
+            first.sheet.localeCompare(second.sheet) ||
+            first.row - second.row,
+        ),
+      );
       window.dispatchEvent(new Event("ggf-equipment-updated"));
+      if (
+        formMode === "create" &&
+        (result.sheet === "EngineIrigasi" ||
+          result.sheet === "IrigatorIrigasi")
+      ) {
+        try {
+          window.localStorage.setItem(
+            "ggf-equipment-updated",
+            String(Date.now()),
+          );
+        } catch (error) {
+          console.error("Gagal memberi tahu tab lain tentang unit baru:", error);
+        }
+      }
       setActiveRecord(null);
+      setFormMode("view");
       setFormError("");
+      setSuccessMessage(
+        formMode === "edit"
+          ? t("editSuccess")
+          : formMode === "create"
+            ? t("addSuccess")
+            : "",
+      );
+      void loadRecords();
+      void loadHistory();
     } catch (saveError) {
       setFormError(
         saveError instanceof Error ? saveError.message : t("saveError"),
       );
     } finally {
       setIsSaving(false);
+    }
+  };
+
+  const deleteRecord = async () => {
+    if (
+      !activeRecord ||
+      !canDeleteRecords ||
+      (activeRecord.sheet !== "EngineIrigasi" &&
+        activeRecord.sheet !== "IrigatorIrigasi") ||
+      !window.confirm(t("confirmDelete", { code: activeRecord.code || "-" }))
+    ) {
+      return;
+    }
+
+    setIsDeleting(true);
+    setFormError("");
+    try {
+      const response = await fetch("/api/irrigation-equipment", {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sheet: activeRecord.sheet,
+          row: activeRecord.row,
+        }),
+      });
+      const result: unknown = await response.json();
+      if (!response.ok) {
+        throw new Error(
+          result && typeof result === "object" && "error" in result &&
+            typeof result.error === "string"
+            ? result.error
+            : t("deleteError"),
+        );
+      }
+      if (
+        !result ||
+        typeof result !== "object" ||
+        !("success" in result) ||
+        result.success !== true
+      ) {
+        throw new Error(t("deleteError"));
+      }
+
+      setRecords((previousRecords) =>
+        previousRecords.filter(
+          (record) =>
+            record.sheet !== activeRecord.sheet ||
+            record.row !== activeRecord.row,
+        ),
+      );
+      await loadRecords();
+      window.dispatchEvent(new Event("ggf-equipment-updated"));
+      setActiveRecord(null);
+      setFormMode("view");
+      setFormError("");
+      setSuccessMessage(t("deleteSuccess"));
+    } catch (deleteError) {
+      setFormError(
+        deleteError instanceof Error
+          ? deleteError.message
+          : t("deleteError"),
+      );
+    } finally {
+      setIsDeleting(false);
     }
   };
 
@@ -545,6 +816,130 @@ export default function MasterUnitTable() {
   const isIrrigatorView = sheetFilter === "IrigatorIrigasi";
   const isPipeView = sheetFilter === "PipaIrigasi";
   const isSpecificSheetView = isEngineView || isIrrigatorView;
+  const exportSheets: EquipmentSheet[] =
+    exportSheetFilter === "all"
+      ? ["EngineIrigasi", "IrigatorIrigasi", "PipaIrigasi"]
+      : [exportSheetFilter];
+  const downloadExcel = () => {
+    setExportError("");
+    try {
+      const workbookSheets = exportSheets.map((exportSheet) => {
+        const sheetRecords = exportRecords.filter(
+          (record) => record.sheet === exportSheet,
+        );
+        const sheetName =
+          exportSheet === "EngineIrigasi"
+            ? t("engine")
+            : exportSheet === "IrigatorIrigasi"
+              ? t("irrigator")
+              : t("pipe");
+        const headers =
+          exportSheet === "EngineIrigasi"
+            ? [
+                "Tipe Engine",
+                "Kode Engine",
+                "Tahun Perolehan",
+                "Sumber Air",
+                "Area",
+                "Kondisi Engine",
+                "Kalibrasi",
+                "Kapasitas Tanki",
+                "Grade",
+              ]
+            : exportSheet === "IrigatorIrigasi"
+              ? [
+                  "Tipe Irigator",
+                  "Kode Irigator",
+                  "Tahun Perolehan",
+                  t("area"),
+                  "Kondisi Irigator",
+                  "Panjang PE",
+                  "Grade",
+                ]
+              : [
+                  "Area",
+                  "Jenis Pipa",
+                  "UoM",
+                  "Good",
+                  "Average",
+                  "Poor",
+                  "Reject",
+                  "Grand Total",
+                  "Good-Average",
+                ];
+        const rows: ExcelCell[][] = sheetRecords.map((record) => {
+          if (exportSheet === "EngineIrigasi") {
+            return [
+              record.fields["Tipe Engine"] || "-",
+              record.code || "-",
+              excelPlainCell(record.fields["Tahun Perolehan"]),
+              record.fields["Sumber Air"] || "-",
+              record.area || "-",
+              record.status || "-",
+              record.fields.Kalibrasi || "-",
+              excelNumberCell(
+                normalizeTankCapacity(record.fields["Kapasitas Tanki"]),
+                true,
+              ),
+              record.fields.Grade || "-",
+            ];
+          }
+          if (exportSheet === "IrigatorIrigasi") {
+            return [
+              record.fields["Tipe Irigator"] || "-",
+              record.code || "-",
+              excelPlainCell(record.fields["Tahun Perolehan"]),
+              record.area || "-",
+              record.status || "-",
+              excelNumberCell(record.fields["Panjang PE"], true),
+              record.fields.Grade || "-",
+            ];
+          }
+          return [
+            record.fields.Area || "-",
+            record.fields["Jenis Pipa"] || "-",
+            record.fields.UoM || "-",
+            excelPlainCell(record.fields.Good),
+            excelPlainCell(record.fields.Average),
+            excelPlainCell(record.fields.Poor),
+            excelPlainCell(record.fields.Reject),
+            excelNumberCell(record.fields["Grand Total"], true),
+            excelNumberCell(record.fields["Good-Average"], true),
+          ];
+        });
+        return { sheetName, headers, rows };
+      });
+
+      const workbook = createXlsxWorkbook({
+        sheets: workbookSheets,
+      });
+      const blob = new Blob([workbook], {
+        type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      });
+      const downloadUrl = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      const viewName = exportSheetFilter === "EngineIrigasi"
+        ? "engine"
+        : exportSheetFilter === "IrigatorIrigasi"
+          ? "irigator"
+          : exportSheetFilter === "PipaIrigasi"
+            ? "pipa"
+            : "semua";
+      link.href = downloadUrl;
+      link.download = `master-unit-${viewName}-${new Date().toISOString().slice(0, 10)}.xlsx`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(downloadUrl), 1000);
+    } catch (downloadError) {
+      console.error("Gagal mengunduh data Master Unit:", downloadError);
+      setExportError(
+        downloadError instanceof Error
+          ? downloadError.message
+          : t("exportError"),
+      );
+    }
+  };
   const FormIcon =
     activeSheet === "EngineIrigasi"
       ? Cog
@@ -557,7 +952,7 @@ export default function MasterUnitTable() {
   return (
     <>
       <div
-        className="flex h-[calc(100dvh-108px)] min-w-0 w-full flex-col md:h-[calc(100dvh-124px)]"
+        className="flex h-[calc(100dvh-108px)] min-w-0 w-full flex-col md:h-[calc(100dvh-124px)] lg:h-[calc(100dvh+22rem)]"
       >
       <header className="shrink-0 -mx-4 -mt-4 mb-5 border-t border-b border-gray-200 bg-gradient-to-r from-success-50 via-white to-gray-50 px-4 py-5 dark:border-gray-800 dark:from-gray-900 dark:via-gray-900 dark:to-gray-800 md:-mx-6 md:-mt-6 md:px-6">
         <div className="mx-auto flex w-full max-w-7xl items-center gap-4">
@@ -576,6 +971,36 @@ export default function MasterUnitTable() {
       </header>
 
       <div className="mx-auto flex min-h-0 w-full max-w-7xl flex-1 flex-col">
+        {successMessage === t("addSuccess") ? (
+          <div
+            className="ggf-toast"
+            role="status"
+            aria-live="polite"
+            style={{
+              insetInlineEnd: "auto",
+              insetInlineStart: "50%",
+              top: "50%",
+              transform: "translate(-50%, -50%)",
+              animation: "none",
+            }}
+          >
+            <div className="ggf-toast-check" aria-hidden="true">
+              ✓
+            </div>
+            <div>
+              <strong>Informasi</strong>
+              <span>{successMessage}</span>
+            </div>
+          </div>
+        ) : successMessage ? (
+          <p
+            role="status"
+            aria-live="polite"
+            className="fixed start-1/2 top-1/2 z-999999 -translate-x-1/2 -translate-y-1/2 rounded-lg border border-success-200 bg-success-50 px-4 py-3 text-sm text-success-700 shadow-theme-lg dark:border-success-800 dark:bg-success-900/30 dark:text-success-300"
+          >
+            {successMessage}
+          </p>
+        ) : null}
         <section className="flex min-h-0 flex-1 flex-col overflow-clip rounded-2xl border border-gray-200 bg-white shadow-theme-sm dark:border-gray-800 dark:bg-gray-900">
           <div className="shrink-0 border-b border-gray-200 bg-gray-50 px-4 py-4 dark:border-gray-800 dark:bg-gray-900 sm:px-5">
             <div className="flex flex-wrap items-center justify-between gap-3">
@@ -586,15 +1011,91 @@ export default function MasterUnitTable() {
                 </span>{" "}
                 {t("of")} {records.length} {t("unit")}
               </p>
-              <button
-                type="button"
-                onClick={openCreate}
-                className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-success-700 px-3 text-xs font-semibold text-white shadow-theme-xs transition hover:bg-success-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-success-600"
-              >
-                <Plus size={14} aria-hidden="true" />
-                {t("addUnit")}
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <label className="block">
+                  <span className="sr-only">{t("downloadFilter")}</span>
+                  <UnitDropdown
+                    value={exportSheetFilter}
+                    options={[
+                      { value: "all", label: t("allData") },
+                      { value: "EngineIrigasi", label: t("engine") },
+                      { value: "IrigatorIrigasi", label: t("irrigator") },
+                      { value: "PipaIrigasi", label: t("pipe") },
+                    ]}
+                    disabled={false}
+                    className="h-9 rounded-lg border border-gray-300 bg-white px-3 text-xs text-gray-900 outline-none transition focus:border-success-500 focus:ring-2 focus:ring-success-500/20 dark:border-gray-700 dark:bg-gray-900 dark:text-white"
+                    placeholder={t("allData")}
+                    ariaLabel={t("downloadFilter")}
+                    onChange={(value) => {
+                      if (
+                        value === "all" ||
+                        value === "EngineIrigasi" ||
+                        value === "IrigatorIrigasi" ||
+                        value === "PipaIrigasi"
+                      ) {
+                        setExportSheetFilter(value);
+                      }
+                    }}
+                  />
+                </label>
+                <button
+                  type="button"
+                  onClick={downloadExcel}
+                  disabled={exportRecords.length === 0}
+                  className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-success-200 bg-white px-3 text-xs font-semibold text-success-700 shadow-theme-xs transition hover:bg-success-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-success-600 disabled:cursor-not-allowed disabled:opacity-50 dark:border-success-800 dark:bg-gray-900 dark:text-success-400 dark:hover:bg-success-500/10"
+                >
+                  <Download size={14} aria-hidden="true" />
+                  {t("downloadExcel")}
+                </button>
+                {areaScope !== null && (
+                  <button
+                    type="button"
+                    onClick={openCreate}
+                    className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-success-700 px-3 text-xs font-semibold text-white shadow-theme-xs transition hover:bg-success-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-success-600"
+                  >
+                    <Plus size={14} aria-hidden="true" />
+                    {t("addUnit")}
+                  </button>
+                )}
+              </div>
             </div>
+            {exportError && (
+              <p
+                role="alert"
+                className="mt-2 text-sm text-error-700 dark:text-error-400"
+              >
+                {exportError}
+              </p>
+            )}
+            {history[0] ? (
+              <p className="mt-2 text-xs text-gray-600 dark:text-gray-400">
+                {t("lastUpdate")}: {t(history[0].action === "added" ? "historyAdded" : "historyUpdated")}
+                {" · "}
+                {history[0].type} {history[0].code || "-"} ({history[0].area || "-"})
+                {" · "}
+                {t("editedBy")}: {history[0].editedBy}
+                {" · "}
+                {t("historyDate")}: {formatUpdateDate(history[0].editedAt)}
+                {" · "}
+                {t("historyTime")}: {formatUpdateTime(history[0].editedAt)}
+              </p>
+            ) : latestUpdatedRecord?.lastEditedAt ? (
+              <p className="mt-2 text-xs text-gray-600 dark:text-gray-400">
+                {t("lastUpdate")}: {latestUpdatedRecord.lastEditedBy || "-"}
+                {" · "}
+                {latestUpdatedRecord.type} {latestUpdatedRecord.code || "-"} ({latestUpdatedRecord.area || "-"})
+                {" · "}
+                {t("updatedFields", {
+                  fields:
+                    latestUpdatedRecord.lastEditedFields?.join(", ") ||
+                    t("noChangedFields"),
+                })}
+                {" · "}
+                {t("historyDate")}: {formatUpdateDate(latestUpdatedRecord.lastEditedAt)}
+                {" · "}
+                {t("historyTime")}: {formatUpdateTime(latestUpdatedRecord.lastEditedAt)}
+              </p>
+            ) : null}
             <div className="mt-3 flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
               <div role="group" aria-label={t("type")} className="flex flex-wrap items-center gap-1.5">
                 {[
@@ -649,24 +1150,37 @@ export default function MasterUnitTable() {
                 </label>
                 <label className="block">
                   <span className="sr-only">{t("statusFilter")}</span>
-                  <select
+                  <UnitDropdown
                     value={status}
-                    onChange={(event) => setStatus(event.target.value)}
+                    options={[
+                      { value: "all", label: t("allStatus") },
+                      ...STATUS_OPTIONS.map((option) => ({
+                        value: option,
+                        label: t(
+                          option === "Ready"
+                            ? "ready"
+                            : option === "Perbaikan"
+                              ? "repair"
+                              : option === "Dipinjam"
+                                ? "borrowed"
+                                : "fada",
+                        ),
+                      })),
+                    ]}
+                    disabled={false}
                     className="h-9 w-full rounded-lg border border-gray-300 bg-white px-3 text-xs text-gray-900 outline-none transition focus:border-success-500 focus:ring-2 focus:ring-success-500/20 dark:border-gray-700 dark:bg-gray-900 dark:text-white sm:w-auto"
-                  >
-                    <option value="all">{t("allStatus")}</option>
-                    {STATUS_OPTIONS.map((option) => (
-                      <option key={option} value={option}>
-                        {t(option === "Ready" ? "ready" : option === "Perbaikan" ? "repair" : option === "Dipinjam" ? "borrowed" : "fada")}
-                      </option>
-                    ))}
-                  </select>
+                    placeholder={t("allStatus")}
+                    ariaLabel={t("statusFilter")}
+                    scrollOptions={false}
+                    optionTextClassName="text-xs"
+                    onChange={setStatus}
+                  />
                 </label>
               </div>
             </div>
           </div>
 
-          <div className="min-h-0 flex-1 overflow-y-auto">
+          <div className="min-h-0 flex-1 scroll-smooth overflow-y-auto">
           {isLoading ? (
             <p role="status" className="px-5 py-8 text-center text-sm text-gray-500 dark:text-gray-400">
               {t("loading")}
@@ -721,7 +1235,7 @@ export default function MasterUnitTable() {
                             ["Kalibrasi", record.fields.Kalibrasi],
                             [
                               "Kapasitas Tanki",
-                              normalizeTankCapacity(
+                              formatTankCapacity(
                                 record.fields["Kapasitas Tanki"],
                               ),
                             ],
@@ -743,7 +1257,12 @@ export default function MasterUnitTable() {
                             ["Tipe Irigator", record.fields["Tipe Irigator"]],
                             ["Tahun Perolehan", record.fields["Tahun Perolehan"]],
                             [t("area"), record.area],
-                            ["Panjang PE", record.fields["Panjang PE"]],
+                            [
+                              "Panjang PE",
+                              formatNumberWithThousandsSeparator(
+                                record.fields["Panjang PE"],
+                              ),
+                            ],
                             ["Grade", record.fields.Grade],
                           ].map(([label, value]) => (
                             <div key={label} className="min-w-0">
@@ -762,8 +1281,18 @@ export default function MasterUnitTable() {
                             ["Average", record.fields.Average],
                             ["Poor", record.fields.Poor],
                             ["Reject", record.fields.Reject],
-                            ["Grand Total", record.fields["Grand Total"]],
-                            ["Good-Average", record.fields["Good-Average"]],
+                            [
+                              "Grand Total",
+                              formatNumberWithThousandsSeparator(
+                                record.fields["Grand Total"],
+                              ),
+                            ],
+                            [
+                              "Good-Average",
+                              formatNumberWithThousandsSeparator(
+                                record.fields["Good-Average"],
+                              ),
+                            ],
                           ].map(([label, value]) => (
                             <div key={label} className="min-w-0">
                               <dt className="text-gray-500 dark:text-gray-400">{label}</dt>
@@ -809,7 +1338,7 @@ export default function MasterUnitTable() {
                     ))}
                   </colgroup>
                 )}
-                <thead className="sticky top-0 z-10 bg-gray-50 text-[11px] uppercase tracking-wide text-gray-500 dark:bg-gray-800 dark:text-gray-400">
+                <thead className="bg-gray-50 text-[11px] uppercase tracking-wide text-gray-500 dark:bg-gray-800 dark:text-gray-400">
                   <tr>
                     {(isEngineView
                       ? ["Tipe Engine", "Kode Engine", "Tahun Perolehan", "Sumber Air", "Area", "Kondisi Engine", "Kalibrasi", "Kapasitas Tanki", "Grade", t("actions")]
@@ -822,7 +1351,7 @@ export default function MasterUnitTable() {
                       <th
                         key={`${header}-${index}`}
                         scope="col"
-                        className={`text-start font-semibold ${
+                        className={`sticky top-0 z-10 bg-gray-50 text-start font-semibold dark:bg-gray-800 ${
                           isSpecificSheetView || isPipeView
                             ? "whitespace-normal break-words px-1.5 py-2 text-[9px] leading-tight"
                             : "px-5 py-3"
@@ -852,7 +1381,7 @@ export default function MasterUnitTable() {
                           </span>
                         </td>
                         <td className="break-words px-1.5 py-2 text-gray-600 dark:text-gray-300">{record.fields.Kalibrasi || "-"}</td>
-                        <td className="break-words px-1.5 py-2 text-gray-600 dark:text-gray-300">{normalizeTankCapacity(record.fields["Kapasitas Tanki"]) || "-"}</td>
+                        <td className="break-words px-1.5 py-2 text-gray-600 dark:text-gray-300">{formatTankCapacity(record.fields["Kapasitas Tanki"]) || "-"}</td>
                         <td className="break-words px-1.5 py-2 text-gray-600 dark:text-gray-300">{record.fields.Grade || "-"}</td>
                       </>
                       ) : isIrrigatorView ? (
@@ -866,7 +1395,7 @@ export default function MasterUnitTable() {
                             {record.status || "-"}
                           </span>
                         </td>
-                        <td className="break-words px-1.5 py-2 text-gray-600 dark:text-gray-300">{record.fields["Panjang PE"] || "-"}</td>
+                        <td className="break-words px-1.5 py-2 text-gray-600 dark:text-gray-300">{formatNumberWithThousandsSeparator(record.fields["Panjang PE"]) || "-"}</td>
                         <td className="break-words px-1.5 py-2 text-gray-600 dark:text-gray-300">{record.fields.Grade || "-"}</td>
                       </>
                       ) : isPipeView ? (
@@ -878,8 +1407,8 @@ export default function MasterUnitTable() {
                         <td className="break-words px-2 py-3 text-start text-gray-600 dark:text-gray-300">{record.fields.Average || "-"}</td>
                         <td className="break-words px-2 py-3 text-start text-gray-600 dark:text-gray-300">{record.fields.Poor || "-"}</td>
                         <td className="break-words px-2 py-3 text-start text-gray-600 dark:text-gray-300">{record.fields.Reject || "-"}</td>
-                        <td className="break-words px-2 py-3 text-start text-gray-600 dark:text-gray-300">{record.fields["Grand Total"] || "-"}</td>
-                        <td className="break-words px-2 py-3 text-start text-gray-600 dark:text-gray-300">{record.fields["Good-Average"] || "-"}</td>
+                        <td className="break-words px-2 py-3 text-start text-gray-600 dark:text-gray-300">{formatNumberWithThousandsSeparator(record.fields["Grand Total"]) || "-"}</td>
+                        <td className="break-words px-2 py-3 text-start text-gray-600 dark:text-gray-300">{formatNumberWithThousandsSeparator(record.fields["Good-Average"]) || "-"}</td>
                       </>
                       ) : (
                       <>
@@ -920,6 +1449,76 @@ export default function MasterUnitTable() {
             </>
           )}
           </div>
+          <div className="shrink-0 border-t border-gray-200 dark:border-gray-800">
+            <div className="flex items-center gap-2 px-4 py-3 sm:px-5">
+              <History
+                size={17}
+                className="text-success-600 dark:text-success-400"
+                aria-hidden="true"
+              />
+              <h2 className="text-sm font-semibold text-gray-900 dark:text-white">
+                {t("historyTitle")}
+              </h2>
+            </div>
+            {isLoadingHistory ? (
+              <p
+                role="status"
+                className="px-5 pb-4 text-center text-xs text-gray-500 dark:text-gray-400"
+              >
+                {t("loadingHistory")}
+              </p>
+            ) : historyError ? (
+              <p
+                role="alert"
+                className="px-5 pb-4 text-center text-xs text-error-700 dark:text-error-400"
+              >
+                {historyError}
+              </p>
+            ) : history.length === 0 ? (
+              <p className="px-5 pb-4 text-center text-xs text-gray-500 dark:text-gray-400">
+                {t("emptyHistory")}
+              </p>
+            ) : (
+              <div className="max-h-56 overflow-auto">
+                <table className="w-full min-w-[640px] text-start text-xs">
+                  <thead className="sticky top-0 bg-gray-50 text-[10px] uppercase text-gray-500 dark:bg-gray-800 dark:text-gray-400">
+                    <tr>
+                      <th scope="col" className="px-4 py-2 font-semibold">{t("historyDate")}</th>
+                      <th scope="col" className="px-4 py-2 font-semibold">{t("historyTime")}</th>
+                      <th scope="col" className="px-4 py-2 font-semibold">{t("historyUnit")}</th>
+                      <th scope="col" className="px-4 py-2 font-semibold">{t("historyCode")}</th>
+                      <th scope="col" className="px-4 py-2 font-semibold">{t("editedBy")}</th>
+                      <th scope="col" className="px-4 py-2 font-semibold">{t("historyActivity")}</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-gray-100 dark:divide-gray-800">
+                    {history.map((entry) => (
+                      <tr key={entry.id}>
+                        <td className="whitespace-nowrap px-4 py-2 text-gray-600 dark:text-gray-300">
+                          {formatUpdateDate(entry.editedAt)}
+                        </td>
+                        <td className="whitespace-nowrap px-4 py-2 text-gray-600 dark:text-gray-300">
+                          {formatUpdateTime(entry.editedAt)}
+                        </td>
+                        <td className="px-4 py-2 text-gray-600 dark:text-gray-300">
+                          {entry.type} · {entry.area || "-"}
+                        </td>
+                        <td className="px-4 py-2 font-semibold text-gray-900 dark:text-white">
+                          {entry.code || "-"}
+                        </td>
+                        <td className="px-4 py-2 text-gray-600 dark:text-gray-300">
+                          {entry.editedBy}
+                        </td>
+                        <td className="px-4 py-2 text-gray-600 dark:text-gray-300">
+                          {t(entry.action === "added" ? "historyAdded" : "historyUpdated")}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
         </section>
       </div>
       </div>
@@ -930,7 +1529,7 @@ export default function MasterUnitTable() {
         className="mx-3 max-h-[90dvh] max-w-3xl overflow-hidden border border-gray-200 shadow-theme-xl dark:border-gray-700"
       >
         <form onSubmit={saveRecord} className="flex max-h-[90dvh] flex-col">
-          <div className="border-b border-success-100 bg-gradient-to-r from-success-50 via-white to-gray-50 px-4 py-4 pe-14 dark:border-gray-800 dark:from-gray-900 dark:via-gray-900 dark:to-gray-800 sm:px-6 sm:py-5">
+          <div className="border-b border-success-100 bg-gradient-to-r from-success-50 via-white to-gray-50 px-4 py-4 pe-14 dark:border-gray-800 dark:from-gray-900 dark:via-gray-900 dark:to-gray-800 sm:px-6 sm:py-5 sm:pe-20">
             <div className="flex min-w-0 items-center gap-3">
               <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-success-100 text-success-700 shadow-theme-xs dark:bg-success-500/15 dark:text-success-400">
                 <FormIcon size={21} aria-hidden="true" />
@@ -987,8 +1586,22 @@ export default function MasterUnitTable() {
             <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
               {formFields.map(([field, value, fieldKey]) => {
                 const isArea = field === "Area";
-                const isCalibration = field.trim() === "Kalibrasi";
+                const isAreaReadOnly =
+                  isArea &&
+                  areaScope !== null &&
+                  areaScope !== "PG1" &&
+                  (activeSheet === "EngineIrigasi" ||
+                    activeSheet === "IrigatorIrigasi");
                 const isTankCapacity = field.trim() === "Kapasitas Tanki";
+                const isPipeTotal =
+                  activeSheet === "PipaIrigasi" &&
+                  ["Grand Total", "Good-Average"].includes(field.trim());
+                const isPipeCount =
+                  activeSheet === "PipaIrigasi" &&
+                  ["Good", "Average", "Poor", "Reject"].includes(field.trim());
+                const isPeLength =
+                  activeSheet === "IrigatorIrigasi" &&
+                  field.trim() === "Panjang PE";
                 const isNormality =
                   activeSheet === "EngineIrigasi" &&
                   ["HM", "RPM", "Thermal indicator"].includes(field.trim());
@@ -1005,6 +1618,9 @@ export default function MasterUnitTable() {
                 const isIrrigatorNormality =
                   activeSheet === "IrigatorIrigasi" &&
                   ["Presure gauge", "Speed controller"].includes(field.trim());
+                const isAmpereCharge =
+                  activeSheet === "EngineIrigasi" &&
+                  field.trim() === "Ampere/Charge";
                 const isGradeOrWaterSource = isGrade || isWaterSource;
                 const isStatus =
                   field === "Kondisi Engine" || field === "Kondisi Irigator";
@@ -1020,6 +1636,10 @@ export default function MasterUnitTable() {
                   value && !IRRIGATOR_NORMALITY_OPTIONS.includes(value)
                     ? [value, ...IRRIGATOR_NORMALITY_OPTIONS]
                     : IRRIGATOR_NORMALITY_OPTIONS;
+                const ampereChargeOptions =
+                  value && !AMPERE_CHARGE_OPTIONS.includes(value)
+                    ? [value, ...AMPERE_CHARGE_OPTIONS]
+                    : AMPERE_CHARGE_OPTIONS;
                 const gradeOrWaterSourceOptions = isGrade
                   ? GRADE_OPTIONS
                   : WATER_SOURCE_OPTIONS;
@@ -1027,19 +1647,12 @@ export default function MasterUnitTable() {
                   value && !gradeOrWaterSourceOptions.includes(value)
                     ? [value, ...gradeOrWaterSourceOptions]
                     : gradeOrWaterSourceOptions;
-                const availableEngineCodeOptions =
-                  value && !engineCodeOptions.includes(value)
-                    ? [value, ...engineCodeOptions]
-                    : engineCodeOptions;
-                const availableIrrigatorCodeOptions =
-                  value && !irrigatorCodeOptions.includes(value)
-                    ? [value, ...irrigatorCodeOptions]
-                    : irrigatorCodeOptions;
                 const isFieldDropdown =
                   isArea ||
                   isStatus ||
                   isNormality ||
                   isIrrigatorNormality ||
+                  isAmpereCharge ||
                   isGradeOrWaterSource;
                 const fieldDropdownOptions = isArea
                   ? availableAreaOptions.map((option) => ({
@@ -1061,6 +1674,11 @@ export default function MasterUnitTable() {
                           value: option,
                           label: option,
                         }))
+                      : isAmpereCharge
+                        ? ampereChargeOptions.map((option) => ({
+                            value: option,
+                            label: option,
+                          }))
                     : isGradeOrWaterSource
                       ? availableGradeOrWaterSourceOptions.map((option) => ({
                           value: option,
@@ -1081,7 +1699,9 @@ export default function MasterUnitTable() {
                         }));
                 const fieldDropdownPlaceholder = isArea
                   ? t("selectArea")
-                  : isGradeOrWaterSource || isIrrigatorNormality
+                  : isGradeOrWaterSource ||
+                      isIrrigatorNormality ||
+                      isAmpereCharge
                     ? field.trim()
                     : t("status");
                 const inputClassName = `h-10 w-full rounded-lg border border-gray-200 bg-white px-3 text-sm text-gray-900 outline-none transition focus:border-success-500 focus:ring-2 focus:ring-success-500/20 disabled:cursor-not-allowed disabled:bg-gray-100 read-only:bg-gray-50 dark:border-gray-700 dark:bg-gray-800 dark:text-white dark:disabled:bg-gray-900 dark:read-only:bg-gray-900 ${
@@ -1096,68 +1716,30 @@ export default function MasterUnitTable() {
                     <span className="mb-1.5 block truncate text-xs font-semibold text-gray-700 dark:text-gray-300">
                       {field.trim()}
                     </span>
-                    {isEngineCode ? (
-                      <UnitDropdown
+                    {isAreaReadOnly ? (
+                      <input
+                        type="text"
                         value={value ?? ""}
-                        options={availableEngineCodeOptions.map((option) => ({
-                          value: option,
-                          label: option,
-                        }))}
-                        disabled={!isEditing}
+                        readOnly
                         className={inputClassName}
-                        placeholder="Pilih kode Engine"
-                        ariaLabel="Kode Engine"
-                        searchable
-                        searchPlaceholder="Cari kode Engine"
-                        onChange={(selectedCode) => {
-                          const selectedEngine = records.find(
-                            (record) =>
-                              record.sheet === "EngineIrigasi" &&
-                              record.type === "Engine" &&
-                              record.code.trim() === selectedCode,
-                          );
-                          setDraftFields((previous) => ({
-                            ...previous,
-                            [fieldKey]: selectedCode,
-                            "Tipe Engine": getFieldValue(
-                              selectedEngine,
-                              "Tipe Engine",
-                            ),
-                          }));
-                        }}
+                        aria-label={field.trim()}
                       />
-                    ) : isIrrigatorCode ? (
-                      <UnitDropdown
+                    ) : isEngineCode || isIrrigatorCode ? (
+                      <input
+                        type="text"
                         value={value ?? ""}
-                        options={availableIrrigatorCodeOptions.map(
-                          (option) => ({
-                            value: option,
-                            label: option,
-                          }),
-                        )}
-                        disabled={!isEditing}
-                        className={inputClassName}
-                        placeholder="Pilih kode Irigator"
-                        ariaLabel="Kode Irigator"
-                        searchable
-                        searchPlaceholder="Cari kode Irigator"
-                        onChange={(selectedCode) => {
-                          const selectedIrrigator = records.find(
-                            (record) =>
-                              record.sheet === "IrigatorIrigasi" &&
-                              record.type === "Irrigator" &&
-                              record.code.trim() === selectedCode,
-                          );
+                        readOnly={
+                          !isEditing ||
+                          (formMode === "edit" && areaScope !== "PG1")
+                        }
+                        onChange={(event) =>
                           setDraftFields((previous) => ({
                             ...previous,
-                            [fieldKey]: selectedCode,
-                            "Tipe Irigator":
-                              getFieldValue(
-                                selectedIrrigator,
-                                "Tipe Irigator",
-                              ) || selectedIrrigator?.group || "",
-                          }));
-                        }}
+                            [fieldKey]: event.target.value,
+                          }))
+                        }
+                        className={inputClassName}
+                        aria-label={field.trim()}
                       />
                     ) : isFieldDropdown ? (
                       <UnitDropdown
@@ -1176,20 +1758,31 @@ export default function MasterUnitTable() {
                       />
                     ) : (
                       <input
-                        type={isTankCapacity ? "number" : "text"}
-                        step={isTankCapacity ? 1 : undefined}
+                        type="text"
+                        inputMode={
+                          isTankCapacity || isPipeTotal || isPipeCount
+                            ? "numeric"
+                            : undefined
+                        }
                         value={
                           isTankCapacity
-                            ? normalizeTankCapacity(value)
+                            ? formatTankCapacity(value)
+                            : isPeLength || isPipeTotal || isPipeCount
+                              ? formatNumberWithThousandsSeparator(value)
                             : value ?? ""
                         }
-                        readOnly={!isEditing || isCalibration}
-                        onChange={(event) =>
+                        readOnly={!isEditing}
+                        onChange={(event) => {
+                          const nextValue = isTankCapacity
+                            ? event.target.value.replace(/\D/g, "")
+                            : isPeLength || isPipeTotal || isPipeCount
+                              ? event.target.value.replace(/,/g, "")
+                            : event.target.value;
                           setDraftFields((previous) => ({
                             ...previous,
-                            [fieldKey]: event.target.value,
-                          }))
-                        }
+                            [fieldKey]: nextValue,
+                          }));
+                        }}
                         className={inputClassName}
                       />
                     )}
@@ -1209,6 +1802,21 @@ export default function MasterUnitTable() {
           </div>
 
           <div className="flex flex-col gap-2 border-t border-gray-200 bg-white p-4 dark:border-gray-800 dark:bg-gray-900 sm:flex-row sm:justify-end sm:px-6">
+            {formMode === "edit" &&
+              canDeleteRecords &&
+              activeRecord &&
+              (activeRecord.sheet === "EngineIrigasi" ||
+                activeRecord.sheet === "IrigatorIrigasi") && (
+                <button
+                  type="button"
+                  onClick={() => void deleteRecord()}
+                  disabled={isSaving || isDeleting}
+                  className="order-last inline-flex h-10 items-center justify-center gap-2 rounded-lg border border-error-300 px-4 text-sm font-semibold text-error-700 transition hover:bg-error-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-error-600 disabled:cursor-not-allowed disabled:opacity-60 dark:border-error-800 dark:text-error-400 dark:hover:bg-error-500/10 sm:order-first sm:me-auto"
+                >
+                  <Trash2 size={16} aria-hidden="true" />
+                  {isDeleting ? t("deleting") : t("delete")}
+                </button>
+              )}
             {formMode === "view" ? (
               <>
                 <button
@@ -1230,6 +1838,7 @@ export default function MasterUnitTable() {
               <>
                 <button
                   type="button"
+                  disabled={isSaving || isDeleting}
                   onClick={() => {
                     if (formMode === "edit") {
                       if (activeRecord) {
@@ -1247,7 +1856,7 @@ export default function MasterUnitTable() {
                 </button>
                 <button
                   type="submit"
-                  disabled={isSaving}
+                  disabled={isSaving || isDeleting}
                   className="h-10 rounded-lg bg-success-700 px-4 text-sm font-semibold text-white shadow-theme-xs transition hover:bg-success-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-success-600 disabled:cursor-not-allowed disabled:opacity-60 sm:min-w-32"
                 >
                   {isSaving ? t("saving") : t("save")}

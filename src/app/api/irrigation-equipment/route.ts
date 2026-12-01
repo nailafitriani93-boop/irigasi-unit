@@ -6,7 +6,13 @@ import {
   isAreaScope,
 } from "@/lib/areaAccess";
 import {
+  getCalibrationResetArchiveYear,
+  getLatestAppliedCalibrationResetArchiveYear,
+} from "@/lib/calibrationArchive";
+import {
+  ensureEquipmentAuditSchema,
   ensureIrrigationEquipmentSeeded,
+  recordEquipmentHistory,
   saveEquipmentRecord,
   toEquipmentRecord,
   type EquipmentRecord,
@@ -22,6 +28,26 @@ import type { PoolClient } from "pg";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
+
+const EQUIPMENT_DELETE_USERNAME = "100001";
+
+async function canDeleteEquipment(userId: string | null | undefined) {
+  if (!userId) return false;
+
+  const result = await db.query<{ username: string; role_id: string }>(
+    `SELECT username, role_id
+     FROM public.managed_users
+     WHERE id = $1 AND status = 'Aktif'
+     LIMIT 1`,
+    [userId],
+  );
+  const user = result.rows[0];
+
+  return (
+    user?.username === EQUIPMENT_DELETE_USERNAME &&
+    user.role_id.trim().toLowerCase() === "admin"
+  );
+}
 
 const equipmentSelect = `
   SELECT
@@ -46,7 +72,10 @@ const equipmentSelect = `
     NULL::text AS max_speed,
     NULL::text AS pressure_gauge,
     NULL::text AS speed_controller,
-    e.source_fields
+    e.source_fields,
+    e.last_edited_at::text AS last_edited_at,
+    e.last_edited_by,
+    e.last_edited_fields
   FROM public.equipment e
 `;
 
@@ -88,7 +117,8 @@ function parseRecord(value: unknown): EquipmentRecord | null {
     (expectedType === "Pipa" &&
       (typeof fields["Jenis Pipa"] !== "string" ||
         !fields["Jenis Pipa"].trim() ||
-        fields.Area !== record.area))
+        fields.Area !== record.area)) ||
+    (expectedType !== "Pipa" && fields.Area !== record.area)
   ) {
     return null;
   }
@@ -289,6 +319,7 @@ function canManageArea(area: string, areaScope: string) {
 function areaScopedEquipmentResponse(
   records: EquipmentRecord[],
   areaScope: string | null,
+  canDeleteRecords: boolean,
 ) {
   const scopedRecords =
     areaScope && areaScope !== "PG1"
@@ -296,6 +327,7 @@ function areaScopedEquipmentResponse(
       : records;
   const headers: Record<string, string> = {
     "Cache-Control": "no-store",
+    "X-Can-Delete-Equipment": String(canDeleteRecords),
   };
   if (areaScope) headers["X-Area-Scope"] = areaScope;
 
@@ -324,6 +356,7 @@ export async function GET(request: Request) {
     const responseAreaScope = includeAllAreas
       ? null
       : access?.areaScope ?? null;
+    const canDeleteRecords = await canDeleteEquipment(access?.session.userId);
 
     const rawYear = new URL(request.url).searchParams.get("year");
     const requestedYear = rawYear === null ? undefined : Number(rawYear);
@@ -339,7 +372,14 @@ export async function GET(request: Request) {
       );
     }
 
-    const snapshot = await getMasterDataSnapshot(requestedYear);
+    let snapshot = await getMasterDataSnapshot(requestedYear);
+    if (!snapshot && requestedYear !== undefined && access) {
+      const resetArchiveYear =
+        await getCalibrationResetArchiveYear(requestedYear);
+      if (resetArchiveYear !== null) {
+        snapshot = await getMasterDataSnapshot(resetArchiveYear);
+      }
+    }
     if (!access && requestedYear !== undefined && !snapshot?.is_active) {
       return NextResponse.json(
         { error: "Data arsip hanya tersedia setelah login." },
@@ -352,8 +392,39 @@ export async function GET(request: Request) {
         { status: 404, headers: { "Cache-Control": "no-store" } },
       );
     }
-    if (!snapshot) {
-      return areaScopedEquipmentResponse([], responseAreaScope);
+    if (
+      !snapshot &&
+      requestedYear === undefined &&
+      includeAllAreas &&
+      access
+    ) {
+      const resetArchiveYear =
+        await getLatestAppliedCalibrationResetArchiveYear();
+      if (resetArchiveYear !== null) {
+        const resetSnapshot = await getMasterDataSnapshot(resetArchiveYear);
+        if (resetSnapshot) {
+          const dashboardRecords = equipmentRecordsFromSnapshot(
+            resetSnapshot,
+            "PG1",
+          ).map((record) =>
+            record.type === "Engine"
+              ? {
+                  ...record,
+                  fields: { ...record.fields, Kalibrasi: "Belum" },
+                }
+              : record,
+          );
+          const pipeRecords = mergePipeRecords(
+            pipeRecordsFromWorkbook(resetSnapshot.workbook_data),
+            await getStoredPipeRecords(),
+          );
+          return areaScopedEquipmentResponse(
+            [...dashboardRecords, ...pipeRecords],
+            responseAreaScope,
+            canDeleteRecords,
+          );
+        }
+      }
     }
     if (snapshot && !snapshot.is_active) {
       return areaScopedEquipmentResponse(
@@ -362,6 +433,7 @@ export async function GET(request: Request) {
           ...pipeRecordsFromWorkbook(snapshot.workbook_data),
         ],
         responseAreaScope,
+        canDeleteRecords,
       );
     }
 
@@ -370,12 +442,17 @@ export async function GET(request: Request) {
       `${equipmentSelect}
        ORDER BY e.source_sheet, e.source_row`,
     );
-    const equipmentRecords = snapshot
-      ? applyCalibrationStatusFromWorkbook(
-          result.rows.map(toEquipmentRecord),
-          snapshot.workbook_data,
-        )
-      : result.rows.map(toEquipmentRecord);
+    const activeResetArchiveYear = snapshot?.is_active
+      ? await getLatestAppliedCalibrationResetArchiveYear()
+      : null;
+    const databaseEquipmentRecords = result.rows.map(toEquipmentRecord);
+    const equipmentRecords =
+      snapshot && activeResetArchiveYear !== snapshot.dataset_year
+        ? applyCalibrationStatusFromWorkbook(
+            databaseEquipmentRecords,
+            snapshot.workbook_data,
+          )
+        : databaseEquipmentRecords;
     const datasetPipeRecords = snapshot
       ? pipeRecordsFromWorkbook(snapshot.workbook_data)
       : [];
@@ -387,6 +464,7 @@ export async function GET(request: Request) {
     return areaScopedEquipmentResponse(
       [...equipmentRecords, ...pipeRecords],
       responseAreaScope,
+      canDeleteRecords,
     );
   } catch (error) {
     console.error("GET /api/irrigation-equipment:", error);
@@ -499,11 +577,25 @@ export async function POST(request: Request) {
         ...requestedRecord,
         row: Number(nextRow.rows[0].row_number),
       };
+      const changedFields = Object.entries(record.fields)
+        .filter(([, value]) => Boolean(value?.trim()))
+        .map(([field]) => field.trim());
 
       const id = await saveEquipmentRecord(
         client,
         record,
         access.areaScope,
+        {
+          updatedBy: access.session.name,
+          changedFields,
+        },
+      );
+      await recordEquipmentHistory(
+        client,
+        record,
+        "added",
+        access.session.name,
+        changedFields,
       );
 
       const saved = await selectEquipmentById(client, id);
@@ -623,14 +715,24 @@ export async function PUT(request: Request) {
       }
     }
 
+    await ensureEquipmentAuditSchema();
     const client = await db.connect();
 
     try {
       await client.query("BEGIN");
 
-      const existing = await client.query<{ id: string }>(
+      const existing = await client.query<{
+        id: string;
+        code: string;
+        area_name: string | null;
+        source_fields: Record<string, string | undefined>;
+      }>(
         `
-          SELECT id::text AS id
+          SELECT
+            id::text AS id,
+            code,
+            area_name,
+            source_fields
           FROM public.equipment
           WHERE source_sheet = $1
             AND source_row = $2
@@ -649,11 +751,65 @@ export async function PUT(request: Request) {
         );
       }
 
+      if (access.areaScope !== "PG1") {
+        const existingRecord = existing.rows[0];
+        const codeField =
+          record.sheet === "EngineIrigasi" ? "Kode Engine" : "Kode Irigator";
+
+        if (
+          record.code !== existingRecord.code ||
+          record.fields[codeField] !== existingRecord.code
+        ) {
+          await client.query("ROLLBACK");
+          return NextResponse.json(
+            { error: "Kode Engine atau Irigator tidak dapat diubah oleh pengguna area." },
+            { status: 403 },
+          );
+        }
+
+        if (
+          record.area !== existingRecord.area_name ||
+          record.fields.Area !== existingRecord.area_name
+        ) {
+          await client.query("ROLLBACK");
+          return NextResponse.json(
+            { error: "Area aset tidak dapat diubah oleh pengguna area." },
+            { status: 403 },
+          );
+        }
+      }
+
+      const changedFields = Array.from(
+        new Set([
+          ...Object.keys(existing.rows[0].source_fields ?? {}),
+          ...Object.keys(record.fields),
+        ]),
+      )
+        .filter(
+          (field) =>
+            (existing.rows[0].source_fields?.[field] ?? "") !==
+            (record.fields[field] ?? ""),
+        )
+        .map((field) => field.trim());
+
       await saveEquipmentRecord(
         client,
         record,
         access.areaScope,
+        {
+          updatedBy: access.session.name,
+          changedFields,
+        },
       );
+      if (changedFields.length > 0) {
+        await recordEquipmentHistory(
+          client,
+          record,
+          "updated",
+          access.session.name,
+          changedFields,
+        );
+      }
 
       const saved = await selectEquipmentById(
         client,
@@ -699,6 +855,13 @@ export async function DELETE(request: Request) {
       return NextResponse.json(
         { error: "Autentikasi diperlukan." },
         { status: 401 },
+      );
+    }
+
+    if (!(await canDeleteEquipment(access.session.userId))) {
+      return NextResponse.json(
+        { error: "Hanya admin dengan username 100001 yang dapat menghapus data unit." },
+        { status: 403 },
       );
     }
 

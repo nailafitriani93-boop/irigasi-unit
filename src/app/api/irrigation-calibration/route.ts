@@ -4,7 +4,12 @@ import { db } from "@/lib/db";
 import {
   ensureCalibrationArchiveTable,
   getCalibrationArchive,
+  getLatestAppliedCalibrationResetArchiveYear,
 } from "@/lib/calibrationArchive";
+import {
+  getCalibratedEngineCodes,
+  getMasterDataSnapshot,
+} from "@/lib/masterData";
 import {
   calculateCalibrationResults,
   type CalibrationInput,
@@ -187,7 +192,12 @@ export async function GET(request: Request) {
         return NextResponse.json({ error: "Tahun kalibrasi tidak valid." }, { status: 400 });
       }
 
-      const archive = await getCalibrationArchive(year);
+      const latestResetArchiveYear =
+        await getLatestAppliedCalibrationResetArchiveYear();
+      const archive =
+        latestResetArchiveYear === year
+          ? null
+          : await getCalibrationArchive(year);
       if (archive) {
         if (!Array.isArray(archive.calibration_records)) {
           throw new Error(`Arsip kalibrasi tahun ${year} tidak valid.`);
@@ -278,6 +288,25 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: "Engine tidak ditemukan dalam cakupan area akun." }, { status: 404 });
     }
 
+    const normalizedEngineCode = input.engineCode.trim().toUpperCase();
+    const masterData = await getMasterDataSnapshot();
+    const activeResetArchiveYear = masterData
+      ? await getLatestAppliedCalibrationResetArchiveYear()
+      : null;
+    const masterCalibratedCodes =
+      masterData && activeResetArchiveYear !== masterData.dataset_year
+        ? getCalibratedEngineCodes(masterData.workbook_data)
+        : null;
+    if (
+      engine.source_fields?.["Kalibrasi"]?.trim().toLowerCase() === "sudah" ||
+      masterCalibratedCodes?.has(normalizedEngineCode)
+    ) {
+      return NextResponse.json(
+        { error: `Engine ${input.engineCode} sudah dikalibrasi dan tidak dapat dikalibrasi lagi.` },
+        { status: 409 },
+      );
+    }
+
     const irrigatorResult = await db.query(
       `SELECT 1
        FROM public.equipment
@@ -309,6 +338,48 @@ export async function POST(request: Request) {
 
     try {
       await client.query("BEGIN");
+      await client.query(
+        "SELECT pg_advisory_xact_lock(827341923, hashtext(upper(trim($1))))",
+        [input.engineCode],
+      );
+      const previousCalibration = await client.query<{ calibrated: boolean }>(
+        `SELECT
+           EXISTS (
+             SELECT 1
+             FROM public.irrigation_calibrations
+             WHERE UPPER(BTRIM(engine_code)) = $1
+           ) AS calibrated`,
+        [normalizedEngineCode],
+      );
+      if (previousCalibration.rows[0]?.calibrated) {
+        await client.query("ROLLBACK");
+        return NextResponse.json(
+          { error: `Engine ${input.engineCode} sudah dikalibrasi dan tidak dapat dikalibrasi lagi.` },
+          { status: 409 },
+        );
+      }
+
+      const lockedEngine = await client.query<{
+        calibration_status: string | null;
+      }>(
+        `SELECT source_fields->>'Kalibrasi' AS calibration_status
+         FROM public.equipment
+         WHERE source_sheet = 'EngineIrigasi'
+           AND code = $1
+           AND area_name = $2
+         FOR UPDATE`,
+        [input.engineCode, engine.area_name],
+      );
+      if (
+        lockedEngine.rows[0]?.calibration_status?.trim().toLowerCase() ===
+        "sudah"
+      ) {
+        await client.query("ROLLBACK");
+        return NextResponse.json(
+          { error: "Unit ini sudah dikalibrasi, jadi tidak bisa dikalibrasi lagi." },
+          { status: 409 },
+        );
+      }
 
       const saved = await client.query(
         `INSERT INTO public.irrigation_calibrations (

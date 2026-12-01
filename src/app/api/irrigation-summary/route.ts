@@ -1,5 +1,9 @@
 import { NextResponse } from "next/server";
 import { getAuthenticatedAreaScope } from "@/lib/areaAccess";
+import {
+  getCalibrationResetArchiveYear,
+  getLatestAppliedCalibrationResetArchiveYear,
+} from "@/lib/calibrationArchive";
 import { getMasterDataSnapshot } from "@/lib/masterData";
 
 export const runtime = "nodejs";
@@ -23,7 +27,24 @@ export async function GET(request: Request) {
       );
     }
 
-    const snapshot = await getMasterDataSnapshot(requestedYear);
+    let snapshot = await getMasterDataSnapshot(requestedYear);
+    let calibrationReset = false;
+    if (!snapshot && requestedYear !== undefined && access) {
+      const resetArchiveYear =
+        await getCalibrationResetArchiveYear(requestedYear);
+      if (resetArchiveYear !== null) {
+        snapshot = await getMasterDataSnapshot(resetArchiveYear);
+        calibrationReset = snapshot !== null;
+      }
+    }
+    if (!snapshot && requestedYear === undefined && access) {
+      const resetArchiveYear =
+        await getLatestAppliedCalibrationResetArchiveYear();
+      if (resetArchiveYear !== null) {
+        snapshot = await getMasterDataSnapshot(resetArchiveYear);
+        calibrationReset = snapshot !== null;
+      }
+    }
     if (!access && requestedYear !== undefined && !snapshot?.is_active) {
       return NextResponse.json(
         { error: "Data arsip hanya tersedia setelah login." },
@@ -53,6 +74,7 @@ export async function GET(request: Request) {
         title,
         cells,
         hasMasterData: true,
+        calibrationReset,
         ...(pipeCells ? { pipeCells } : {}),
       },
       { headers: { "Cache-Control": "no-store" } },

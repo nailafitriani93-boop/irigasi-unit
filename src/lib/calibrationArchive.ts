@@ -77,3 +77,27 @@ export async function getCalibrationArchive(year: number) {
   );
   return result.rows[0] ?? null;
 }
+
+export async function getLatestAppliedCalibrationResetArchiveYear() {
+  await ensureCalibrationArchiveTable();
+  const result = await db.query<{ archive_year: number }>(
+    `SELECT archive_year
+     FROM public.irrigation_calibration_year_archives
+     WHERE reset_applied = TRUE
+     ORDER BY archived_at DESC, archive_year DESC
+     LIMIT 1`,
+  );
+  return result.rows[0]?.archive_year ?? null;
+}
+
+export async function getCalibrationResetArchiveYear(resetYear: number) {
+  await ensureCalibrationArchiveTable();
+  const result = await db.query<{ archive_year: number }>(
+    `SELECT archive_year
+     FROM public.irrigation_calibration_year_archives
+     WHERE reset_year = $1 AND reset_applied = TRUE
+     LIMIT 1`,
+    [resetYear],
+  );
+  return result.rows[0]?.archive_year ?? null;
+}

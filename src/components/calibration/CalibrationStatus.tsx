@@ -95,7 +95,17 @@ export default function CalibrationStatus() {
   const [isResetting, setIsResetting] = useState(false);
   const [loadError, setLoadError] = useState("");
   const [archiveMessage, setArchiveMessage] = useState("");
+  const [calibrationSaveMessage, setCalibrationSaveMessage] = useState("");
   const [isCalibrationFormOpen, setIsCalibrationFormOpen] = useState(false);
+
+  useEffect(() => {
+    if (!calibrationSaveMessage) return;
+    const timeout = window.setTimeout(
+      () => setCalibrationSaveMessage(""),
+      3000,
+    );
+    return () => window.clearTimeout(timeout);
+  }, [calibrationSaveMessage]);
 
   useEffect(() => {
     let cancelled = false;
@@ -113,6 +123,8 @@ export default function CalibrationStatus() {
           !isRecord(result) ||
           (result.currentYear !== null &&
             typeof result.currentYear !== "number") ||
+          (result.defaultYear !== null &&
+            typeof result.defaultYear !== "number") ||
           !Array.isArray(result.years) ||
           !result.years.every(
             (year) => Number.isInteger(year) && typeof year === "number",
@@ -126,9 +138,16 @@ export default function CalibrationStatus() {
             typeof year === "number" && Number.isInteger(year),
         );
         const loadedCurrentYear = result.currentYear;
+        const loadedDefaultYear = result.defaultYear;
         if (
           loadedCurrentYear !== null &&
           !years.includes(loadedCurrentYear)
+        ) {
+          throw new Error(t("loadError"));
+        }
+        if (
+          loadedDefaultYear !== null &&
+          !years.includes(loadedDefaultYear)
         ) {
           throw new Error(t("loadError"));
         }
@@ -139,7 +158,7 @@ export default function CalibrationStatus() {
           setSelectedYear((year) =>
             year !== null && years.includes(year)
               ? year
-              : loadedCurrentYear,
+              : loadedDefaultYear,
           );
           setLoadError("");
         }
@@ -311,7 +330,7 @@ export default function CalibrationStatus() {
       const archivedYear = result.archiveYear;
       const resetYear = result.resetYear;
       setArchiveMessage(t("resetSuccess", { year: archivedYear }));
-      setSelectedYear(null);
+      setSelectedYear(resetYear);
       setArchiveYears((years) =>
         [...new Set([resetYear, archivedYear, ...years])]
           .sort((a, b) => b - a),
@@ -331,6 +350,15 @@ export default function CalibrationStatus() {
 
   return (
     <div className="w-full">
+      {calibrationSaveMessage && (
+        <p
+          role="status"
+          aria-live="polite"
+          className="fixed start-1/2 top-1/2 z-999999 -translate-x-1/2 -translate-y-1/2 rounded-lg border border-success-200 bg-success-50 px-4 py-3 text-sm text-success-700 shadow-theme-lg dark:border-success-800 dark:bg-success-900/30 dark:text-success-300"
+        >
+          {calibrationSaveMessage}
+        </p>
+      )}
       <div className="-mx-4 -mt-4 mb-5 border-t border-b border-gray-200 bg-gradient-to-r from-success-50 via-white to-gray-50 px-4 py-5 dark:border-gray-800 dark:from-gray-900 dark:via-gray-900 dark:to-gray-800 md:-mx-6 md:-mt-6 md:px-6">
         <div className="mx-auto flex w-full max-w-7xl items-center gap-4">
           <span className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl bg-success-700 text-white shadow-theme-sm">
@@ -717,7 +745,10 @@ export default function CalibrationStatus() {
             </h2>
             <CalibrationForm
               embedded
-              onSaved={() => setIsCalibrationFormOpen(false)}
+              onSaved={() => {
+                setIsCalibrationFormOpen(false);
+                setCalibrationSaveMessage(t("saveSuccess"));
+              }}
             />
           </div>
         </Modal>

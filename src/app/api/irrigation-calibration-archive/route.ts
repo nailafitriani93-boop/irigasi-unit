@@ -57,6 +57,11 @@ export async function GET() {
     const activeMasterYear = masterVersions.find(
       (version) => version.is_active,
     )?.dataset_year ?? null;
+    const appliedReset = archives.rows.find(
+      (row) =>
+        row.archive_year === activeMasterYear && row.reset_applied,
+    );
+    const defaultYear = appliedReset?.reset_year ?? activeMasterYear;
     const masterYears = new Set(
       masterVersions.map((version) => version.dataset_year),
     );
@@ -73,6 +78,7 @@ export async function GET() {
     return NextResponse.json(
       {
         currentYear: activeMasterYear,
+        defaultYear,
         years: [...years].sort((a, b) => b - a),
         canReset: access.areaScope === "PG1",
       },
@@ -157,16 +163,6 @@ export async function POST() {
         previousArchive.reset_applied &&
         previousArchive.active_master_was_archived
       ) {
-        await client.query(
-          `UPDATE public.irrigation_master_data_versions
-           SET is_active = FALSE
-           WHERE id = $1 AND is_active = TRUE`,
-          [masterData.id],
-        );
-        await client.query(
-          `DELETE FROM public.equipment
-           WHERE source_sheet IN ('EngineIrigasi', 'IrigatorIrigasi')`,
-        );
         await client.query("COMMIT");
         return NextResponse.json(
           { archiveYear, resetYear },
@@ -190,37 +186,6 @@ export async function POST() {
       isCalibrated: boolean;
     }[] = [];
 
-    if (masterData) {
-      const calibratedCodes = getCalibratedEngineCodes(masterData.workbook_data);
-      const engines = await client.query<{
-        source_row: number;
-        code: string;
-        group_name: string;
-        engine_type: string | null;
-        area: string | null;
-      }>(
-        `SELECT
-           source_row,
-           code,
-           subtype AS group_name,
-           source_fields->>'Tipe Engine' AS engine_type,
-           area_name AS area
-         FROM public.equipment
-         WHERE source_sheet = 'EngineIrigasi'
-           AND equipment_type = 'Engine'
-         ORDER BY source_row`,
-      );
-
-      statusRecords = engines.rows.map((engine) => ({
-        sourceRow: engine.source_row,
-        code: engine.code,
-        group: engine.group_name || engine.code.slice(0, 3),
-        area: engine.area ?? "",
-        fields: engine.engine_type ? { "Tipe Engine": engine.engine_type } : {},
-        isCalibrated: calibratedCodes?.has(engine.code.trim().toUpperCase()) ?? false,
-      }));
-    }
-
     const calibrationRecords = await client.query(
       `SELECT ${calibrationColumns}
        FROM public.irrigation_calibrations
@@ -229,6 +194,85 @@ export async function POST() {
        ORDER BY calibration_date DESC, id DESC`,
       [archiveYear],
     );
+
+    if (masterData) {
+      const calibratedCodes = getCalibratedEngineCodes(masterData.workbook_data);
+      const engines = await client.query<{
+        source_row: number;
+        code: string;
+        group_name: string;
+        engine_type: string | null;
+        area: string | null;
+        calibration_status: string | null;
+      }>(
+        `SELECT
+           source_row,
+           code,
+           subtype AS group_name,
+           source_fields->>'Tipe Engine' AS engine_type,
+           area_name AS area,
+           source_fields->>'Kalibrasi' AS calibration_status
+         FROM public.equipment
+         WHERE source_sheet = 'EngineIrigasi'
+           AND equipment_type = 'Engine'
+         ORDER BY source_row`,
+      );
+
+      const latestCalibrationByEngine = new Map<
+        string,
+        { calibrationDate: string; fuelPerHour: number | null }
+      >();
+      for (const record of calibrationRecords.rows) {
+        if (
+          typeof record.engineCode !== "string" ||
+          typeof record.calibrationDate !== "string"
+        ) {
+          continue;
+        }
+        const engineCode = record.engineCode.trim().toUpperCase();
+        if (!latestCalibrationByEngine.has(engineCode)) {
+          latestCalibrationByEngine.set(engineCode, {
+            calibrationDate: record.calibrationDate,
+            fuelPerHour:
+              typeof record.fuelPerHour === "number"
+                ? record.fuelPerHour
+                : null,
+          });
+        }
+      }
+
+      statusRecords = engines.rows.map((engine) => {
+        const engineCode = engine.code.trim().toUpperCase();
+        const calibration = latestCalibrationByEngine.get(engineCode);
+        return {
+          sourceRow: engine.source_row,
+          code: engine.code,
+          group: engine.group_name || engine.code.slice(0, 3),
+          area: engine.area ?? "",
+          fields: {
+            ...(engine.engine_type
+              ? { "Tipe Engine": engine.engine_type }
+              : {}),
+            ...(calibration
+              ? {
+                  "Tanggal Kalibrasi": calibration.calibrationDate,
+                  ...(calibration.fuelPerHour !== null
+                    ? {
+                        "Solar /Jam (L)": String(
+                          calibration.fuelPerHour,
+                        ),
+                      }
+                    : {}),
+                }
+              : {}),
+          },
+          isCalibrated:
+            engine.calibration_status?.trim().toLowerCase() === "sudah" ||
+            latestCalibrationByEngine.has(engineCode) ||
+            Boolean(calibratedCodes?.has(engineCode)),
+        };
+      });
+    }
 
     await client.query(
       `INSERT INTO public.irrigation_calibration_year_archives (
@@ -253,16 +297,6 @@ export async function POST() {
        WHERE calibration_date >= make_date($1, 1, 1)
          AND calibration_date < make_date($1 + 1, 1, 1)`,
       [archiveYear],
-    );
-    await client.query(
-      `UPDATE public.irrigation_master_data_versions
-       SET is_active = FALSE
-       WHERE id = $1 AND is_active = TRUE`,
-      [masterData.id],
-    );
-    await client.query(
-      `DELETE FROM public.equipment
-       WHERE source_sheet IN ('EngineIrigasi', 'IrigatorIrigasi')`,
     );
 
     await client.query("COMMIT");

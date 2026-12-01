@@ -9,17 +9,19 @@ import {
   type CalibrationResults,
 } from "@/lib/irrigationCalibration";
 import { useTranslations } from "next-intl";
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   Activity,
   ArrowLeft,
   Calculator,
+  ChevronDown,
   ClipboardCheck,
   History,
   RotateCcw,
   Save,
   SlidersHorizontal,
 } from "lucide-react";
+import { useClickOutside } from "@/hooks/useClickOutside";
 
 type EquipmentRecord = {
   sheet: string;
@@ -205,6 +207,144 @@ function NumericField({
   );
 }
 
+function CalibrationDropdown({
+  value,
+  options,
+  placeholder,
+  label,
+  className,
+  disabled = false,
+  required = false,
+  searchable = false,
+  searchPlaceholder,
+  noResultsMessage,
+  onChange,
+}: {
+  value: string;
+  options: { value: string; label: string }[];
+  placeholder: string;
+  label: string;
+  className: string;
+  disabled?: boolean;
+  required?: boolean;
+  searchable?: boolean;
+  searchPlaceholder?: string;
+  noResultsMessage?: string;
+  onChange: (value: string) => void;
+}) {
+  const [isOpen, setIsOpen] = useState(false);
+  const [search, setSearch] = useState("");
+  const dropdownRef = useRef<HTMLDivElement>(null);
+  const listboxId = useId();
+  const closeDropdown = useCallback(() => setIsOpen(false), []);
+  const selectedOption = options.find((option) => option.value === value);
+  const filteredOptions = searchable
+    ? options.filter((option) =>
+        option.label.toLowerCase().includes(search.trim().toLowerCase()),
+      )
+    : options;
+
+  useClickOutside(dropdownRef, closeDropdown);
+
+  return (
+    <div ref={dropdownRef} className="relative">
+      <button
+        type="button"
+        disabled={disabled}
+        aria-label={label}
+        role="combobox"
+        aria-required={required}
+        aria-haspopup="listbox"
+        aria-expanded={isOpen}
+        aria-controls={isOpen ? listboxId : undefined}
+        onClick={() => {
+          setSearch("");
+          setIsOpen((open) => !open);
+        }}
+        className={`${className} flex appearance-none items-center justify-between pe-10 text-start`}
+      >
+        <span className="truncate">
+          {selectedOption?.label ?? placeholder}
+        </span>
+      </button>
+      <ChevronDown
+        size={16}
+        aria-hidden="true"
+        className={`pointer-events-none absolute end-3 top-1/2 -translate-y-1/2 text-gray-500 transition-transform dark:text-gray-400 ${
+          isOpen ? "rotate-180" : ""
+        }`}
+      />
+      {isOpen && (
+        <div
+          className="absolute start-0 top-full z-50 mt-1 w-full rounded-lg border border-gray-200 bg-white p-1 shadow-theme-md dark:border-gray-700 dark:bg-gray-900"
+        >
+          {searchable && (
+            <input
+              autoFocus
+              type="search"
+              value={search}
+              onChange={(event) => setSearch(event.target.value)}
+              placeholder={searchPlaceholder ?? placeholder}
+              aria-label={searchPlaceholder ?? label}
+              className="mb-1 h-9 w-full rounded-lg border border-gray-200 bg-white px-3 text-xs text-gray-900 outline-none focus:border-success-500 focus:ring-2 focus:ring-success-500/20 dark:border-gray-700 dark:bg-gray-900 dark:text-white"
+            />
+          )}
+          <div
+            id={listboxId}
+            role="listbox"
+            aria-label={label}
+            className="max-h-44 overflow-y-auto"
+          >
+            <button
+              type="button"
+              role="option"
+              aria-selected={!value}
+              onClick={() => {
+                onChange("");
+                setSearch("");
+                setIsOpen(false);
+              }}
+              className={`flex h-8 w-full items-center rounded-md px-3 text-start text-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-success-600 ${
+                !value
+                  ? "bg-success-50 text-success-700 dark:bg-gray-800 dark:text-success-400"
+                  : "text-gray-800 hover:bg-gray-50 dark:text-gray-200 dark:hover:bg-gray-800"
+              }`}
+            >
+              <span className="truncate">{placeholder}</span>
+            </button>
+            {filteredOptions.length > 0 ? (
+              filteredOptions.map((option) => (
+                <button
+                  key={option.value}
+                  type="button"
+                  role="option"
+                  aria-selected={value === option.value}
+                  onClick={() => {
+                    onChange(option.value);
+                    setSearch("");
+                    setIsOpen(false);
+                  }}
+                  className={`flex h-8 w-full items-center rounded-md px-3 text-start text-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-success-600 ${
+                    value === option.value
+                      ? "bg-success-50 text-success-700 dark:bg-gray-800 dark:text-success-400"
+                      : "text-gray-800 hover:bg-gray-50 dark:text-gray-200 dark:hover:bg-gray-800"
+                  }`}
+                >
+                  <span className="truncate">{option.label}</span>
+                </button>
+              ))
+            ) : searchable ? (
+              <p className="px-3 py-2 text-xs text-gray-500 dark:text-gray-400">
+                {noResultsMessage}
+              </p>
+            ) : null}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function formatValue(value: number) {
   return value.toLocaleString("id-ID", { maximumFractionDigits: 2 });
 }
@@ -236,7 +376,9 @@ export default function CalibrationForm({
   useEffect(() => {
     let cancelled = false;
 
-    const loadData = async () => {
+    const loadEquipment = async () => {
+      if (!cancelled) setIsLoading(true);
+
       try {
         const equipmentResponse = await fetch("/api/irrigation-equipment", {
           cache: "no-store",
@@ -276,7 +418,10 @@ export default function CalibrationForm({
       } finally {
         if (!cancelled) setIsLoading(false);
       }
+    };
 
+    const loadData = async () => {
+      await loadEquipment();
       if (embedded) return;
 
       try {
@@ -308,8 +453,17 @@ export default function CalibrationForm({
     };
 
     void loadData();
+    const handleEquipmentUpdate = () => void loadEquipment();
+    const handleOtherTabEquipmentUpdate = (event: StorageEvent) => {
+      if (event.key === "ggf-equipment-updated") handleEquipmentUpdate();
+    };
+    window.addEventListener("ggf-equipment-updated", handleEquipmentUpdate);
+    window.addEventListener("storage", handleOtherTabEquipmentUpdate);
+
     return () => {
       cancelled = true;
+      window.removeEventListener("ggf-equipment-updated", handleEquipmentUpdate);
+      window.removeEventListener("storage", handleOtherTabEquipmentUpdate);
     };
   }, [embedded, t]);
 
@@ -338,15 +492,31 @@ export default function CalibrationForm({
     [engines, form.area, form.waterSource],
   );
   const selectedEngine = engines.find((engine) => engine.code === form.engineCode);
+  const selectedEngineIsCalibrated =
+    selectedEngine?.fields.Kalibrasi?.trim().toLowerCase() === "sudah" ||
+    history.some(
+      (record) =>
+        record.engineCode.trim().toUpperCase() ===
+        selectedEngine?.code.trim().toUpperCase(),
+    );
   const irrigators = useMemo(
-    () =>
-      equipment
+    () => {
+      const seenCodes = new Set<string>();
+
+      return equipment
         .filter(
           (record) =>
             record.sheet === "IrigatorIrigasi" &&
             (!selectedEngine || record.area === selectedEngine.area),
         )
-        .sort((a, b) => a.code.localeCompare(b.code)),
+        .sort((a, b) => a.code.localeCompare(b.code))
+        .filter((record) => {
+          const normalizedCode = record.code.trim().toUpperCase();
+          if (seenCodes.has(normalizedCode)) return false;
+          seenCodes.add(normalizedCode);
+          return true;
+        });
+    },
     [equipment, selectedEngine],
   );
 
@@ -481,6 +651,10 @@ export default function CalibrationForm({
       setFormError(t("loadError"));
       return;
     }
+    if (selectedEngineIsCalibrated) {
+      setFormError(t("alreadyCalibrated", { code: selectedEngine.code }));
+      return;
+    }
 
     const input: CalibrationInput = {
       calibrationDate: form.calibrationDate,
@@ -605,52 +779,63 @@ export default function CalibrationForm({
               />
             </FormField>
             <FormField label={t("engine")}>
-              <select
-                required
+              <CalibrationDropdown
                 value={form.engineCode}
-                onChange={(event) => handleEngineChange(event.target.value)}
+                options={availableEngines.map((engine) => ({
+                  value: engine.code,
+                  label: `${engine.code} · ${engine.group}`,
+                }))}
+                placeholder={t("selectEngine")}
+                label={t("engine")}
                 className={inputClassName}
                 disabled={isLoading || !availableEngines.length || !!initialEngineCode}
-              >
-                <option value="">{t("selectEngine")}</option>
-                {availableEngines.map((engine) => (
-                  <option key={engine.code} value={engine.code}>
-                    {engine.code} · {engine.group}
-                  </option>
-                ))}
-              </select>
+                required
+                searchable
+                searchPlaceholder={t("engineDropdownSearchPlaceholder")}
+                noResultsMessage={t("engineDropdownNoResults")}
+                onChange={handleEngineChange}
+              />
+              {selectedEngineIsCalibrated && selectedEngine && (
+                <p
+                  role="alert"
+                  className="mt-1 text-xs font-medium text-error-700 dark:text-error-400"
+                >
+                  {t("alreadyCalibrated", { code: selectedEngine.code })}
+                </p>
+              )}
             </FormField>
             <FormField label={t("area")}>
-              <select
+              <CalibrationDropdown
                 value={form.area}
-                onChange={(event) => handleAreaChange(event.target.value)}
+                options={calibrationAreas.map((area) => ({
+                  value: area,
+                  label: area,
+                }))}
+                placeholder={t("area")}
+                label={t("area")}
                 className={inputClassName}
-              >
-                <option value="">{t("area")}</option>
-                {calibrationAreas.map((area) => (
-                  <option key={area} value={area}>
-                    {area}
-                  </option>
-                ))}
-              </select>
+                onChange={handleAreaChange}
+              />
             </FormField>
             <FormField label={t("irrigator")}>
-              <select
-                required
+              <CalibrationDropdown
                 value={form.irrigatorCode}
-                onChange={(event) => updateForm("irrigatorCode", event.target.value)}
+                options={irrigators.map((irrigator) => ({
+                  value: irrigator.code,
+                  label: `${irrigator.code} · ${irrigator.group}`,
+                }))}
+                placeholder={
+                  selectedEngine ? t("selectIrrigator") : t("selectEngine")
+                }
+                label={t("irrigator")}
                 className={inputClassName}
                 disabled={!selectedEngine}
-              >
-                <option value="">
-                  {selectedEngine ? t("selectIrrigator") : t("selectEngine")}
-                </option>
-                {irrigators.map((irrigator) => (
-                  <option key={irrigator.code} value={irrigator.code}>
-                    {irrigator.code} · {irrigator.group}
-                  </option>
-                ))}
-              </select>
+                required
+                searchable
+                searchPlaceholder={t("irrigatorDropdownSearchPlaceholder")}
+                noResultsMessage={t("irrigatorDropdownNoResults")}
+                onChange={(value) => updateForm("irrigatorCode", value)}
+              />
               {selectedEngine && !irrigators.length && (
                 <span className="mt-1 block text-xs text-warning-700 dark:text-warning-400">
                   {t("noIrrigators")}
@@ -658,20 +843,17 @@ export default function CalibrationForm({
               )}
             </FormField>
             <FormField label={t("waterSource")}>
-              <select
+              <CalibrationDropdown
                 value={form.waterSource}
-                onChange={(event) =>
-                  handleWaterSourceChange(event.target.value)
-                }
+                options={waterSources.map((waterSource) => ({
+                  value: waterSource,
+                  label: waterSource,
+                }))}
+                placeholder={t("waterSource")}
+                label={t("waterSource")}
                 className={inputClassName}
-              >
-                <option value="">{t("waterSource")}</option>
-                {waterSources.map((waterSource) => (
-                  <option key={waterSource} value={waterSource}>
-                    {waterSource}
-                  </option>
-                ))}
-              </select>
+                onChange={handleWaterSourceChange}
+              />
             </FormField>
             <FormField label={t("sourceLocation")} optional={t("optional")}>
               <input
@@ -734,16 +916,18 @@ export default function CalibrationForm({
               min={0.01}
             />
             <FormField label={t("flowMeter")}>
-              <select
-                required
+              <CalibrationDropdown
                 value={form.flowMeter}
-                onChange={(event) => updateForm("flowMeter", event.target.value)}
+                options={[
+                  { value: "B,X10", label: "B,X10" },
+                  { value: "B,X1", label: "B,X1" },
+                ]}
+                placeholder={t("selectFlowMeter")}
+                label={t("flowMeter")}
                 className={inputClassName}
-              >
-                <option value="">{t("selectFlowMeter")}</option>
-                <option value="B,X10">B,X10</option>
-                <option value="B,X1">B,X1</option>
-              </select>
+                required
+                onChange={(value) => updateForm("flowMeter", value)}
+              />
             </FormField>
             <NumericField
               label={t("fuelPerHour")}
@@ -854,7 +1038,12 @@ export default function CalibrationForm({
           </button>
           <button
             type="submit"
-            disabled={isSaving || isLoading || !engines.length}
+            disabled={
+              isSaving ||
+              isLoading ||
+              !engines.length ||
+              selectedEngineIsCalibrated
+            }
             className="inline-flex h-10 items-center justify-center gap-2 rounded-lg bg-success-700 px-4 text-sm font-semibold text-white shadow-theme-xs transition hover:bg-success-800 disabled:cursor-not-allowed disabled:opacity-50"
           >
             <Save size={16} aria-hidden="true" />
