@@ -43,8 +43,12 @@ export async function GET() {
 
     await ensureCalibrationArchiveTable();
     const [archives, masterVersions] = await Promise.all([
-      db.query<{ archive_year: number; reset_year: number }>(
-        `SELECT archive_year, reset_year
+      db.query<{
+        archive_year: number;
+        reset_year: number;
+        reset_applied: boolean;
+      }>(
+        `SELECT archive_year, reset_year, reset_applied
          FROM public.irrigation_calibration_year_archives`,
       ),
       getMasterDataVersions(),
@@ -60,7 +64,9 @@ export async function GET() {
     for (const row of archives.rows) {
       if (masterYears.has(row.archive_year)) {
         years.add(row.archive_year);
-        years.add(row.reset_year);
+        if (row.reset_applied) {
+          years.add(row.reset_year);
+        }
       }
     }
 

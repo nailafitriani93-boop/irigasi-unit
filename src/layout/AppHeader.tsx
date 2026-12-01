@@ -14,18 +14,6 @@ const DEFAULT_ACCESS_PAGES = [
   "profile",
 ];
 
-function isCalibrationStatusRecord(
-  value: unknown,
-): value is { isCalibrated: boolean } {
-  return (
-    typeof value === "object" &&
-    value !== null &&
-    !Array.isArray(value) &&
-    "isCalibrated" in value &&
-    typeof value.isCalibrated === "boolean"
-  );
-}
-
 const AppHeader: React.FC = () => {
   const pathname = usePathname();
   const masterUnitT = useTranslations("masterUnit");
@@ -34,9 +22,6 @@ const AppHeader: React.FC = () => {
   const [isLoggedIn, setIsLoggedIn] = useState(false);
   const [isInitialized, setIsInitialized] = useState(false);
   const [isPortalLoading, setIsPortalLoading] = useState(false);
-  const [uncalibratedEngineCount, setUncalibratedEngineCount] = useState<
-    number | null
-  >(null);
 
   const handlePortalClick = (event: React.MouseEvent<HTMLAnchorElement>) => {
     if (
@@ -102,80 +87,6 @@ const AppHeader: React.FC = () => {
       window.removeEventListener("ggf-user-updated", refresh);
     };
   }, []);
-
-  useEffect(() => {
-    if (!isLoggedIn) {
-      setUncalibratedEngineCount(null);
-      return;
-    }
-
-    let cancelled = false;
-
-    const refreshCalibrationCount = async () => {
-      try {
-        const response = await fetch("/api/irrigation-calibration-status", {
-          cache: "no-store",
-        });
-        const result: unknown = await response.json();
-
-        if (!response.ok) {
-          const message =
-            typeof result === "object" &&
-            result !== null &&
-            "error" in result &&
-            typeof result.error === "string"
-              ? result.error
-              : "Gagal memuat status kalibrasi engine.";
-          throw new Error(message);
-        }
-
-        if (
-          !Array.isArray(result) ||
-          !result.every(isCalibrationStatusRecord)
-        ) {
-          throw new Error("Format status kalibrasi engine tidak valid.");
-        }
-
-        if (!cancelled) {
-          setUncalibratedEngineCount(
-            result.filter((engine) => !engine.isCalibrated).length,
-          );
-        }
-      } catch (error) {
-        if (!cancelled) {
-          console.error("Gagal memuat jumlah engine belum dikalibrasi:", error);
-        }
-      }
-    };
-
-    void refreshCalibrationCount();
-    window.addEventListener("focus", refreshCalibrationCount);
-    window.addEventListener(
-      "ggf-equipment-updated",
-      refreshCalibrationCount,
-    );
-    window.addEventListener(
-      "ggf-master-data-updated",
-      refreshCalibrationCount,
-    );
-    window.addEventListener("ggf-user-updated", refreshCalibrationCount);
-    const refreshInterval = window.setInterval(refreshCalibrationCount, 60_000);
-
-    return () => {
-      cancelled = true;
-      window.removeEventListener("focus", refreshCalibrationCount);
-      window.removeEventListener(
-        "ggf-equipment-updated",
-        refreshCalibrationCount,
-      );
-      window.removeEventListener(
-        "ggf-master-data-updated",
-        refreshCalibrationCount,
-      );
-      window.removeEventListener("ggf-user-updated", refreshCalibrationCount);
-      window.clearInterval(refreshInterval);
-    };
-  }, [isLoggedIn, pathname]);
 
   const allItems = [
     {
@@ -268,10 +179,6 @@ const AppHeader: React.FC = () => {
                   const active = href !== null && pathname === href;
                   const isCalibrationLocked =
                     href === "/kalibrasi" && !isLoggedIn;
-                  const showCalibrationCount =
-                    href === "/kalibrasi" &&
-                    uncalibratedEngineCount !== null &&
-                    uncalibratedEngineCount > 0;
                   const itemClassName = cn(
                     "flex min-h-[44px] items-center justify-center whitespace-nowrap rounded-t-xl border-b-2 px-3 text-[12px] font-semibold transition-colors duration-150",
                     isCalibrationLocked
@@ -310,22 +217,9 @@ const AppHeader: React.FC = () => {
                       <Link
                         key={href}
                         href={href}
-                        aria-label={
-                          showCalibrationCount
-                            ? `${label}, ${uncalibratedEngineCount} engine belum dikalibrasi`
-                            : undefined
-                        }
                         className={itemClassName}
                       >
                         {label}
-                        {showCalibrationCount && (
-                          <span
-                            aria-hidden="true"
-                            className="ms-1 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-error-600 px-1 text-[9px] font-bold leading-none tabular-nums text-white"
-                          >
-                            {uncalibratedEngineCount}
-                          </span>
-                        )}
                       </Link>
                     )
                   );
