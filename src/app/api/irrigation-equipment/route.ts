@@ -8,6 +8,7 @@ import {
 import {
   getCalibrationResetArchiveYear,
   getLatestAppliedCalibrationResetArchiveYear,
+  getLatestAppliedCalibrationResetYear,
 } from "@/lib/calibrationArchive";
 import {
   ensureEquipmentAuditSchema,
@@ -30,6 +31,38 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 const EQUIPMENT_DELETE_USERNAME = "100001";
+const REQUIRED_UNIT_FIELDS: Partial<
+  Record<EquipmentRecord["sheet"], string[]>
+> = {
+  EngineIrigasi: [
+    "Tipe Engine",
+    "Kode Engine",
+    "Tahun Perolehan",
+    "Sumber Air",
+    "Area",
+    "Kondisi Engine",
+    "Kalibrasi",
+    "Kapasitas Tanki",
+    "Grade",
+    "RPM",
+    "HM",
+    "Thermal indicator",
+    "Ampere/Charge",
+    "Keterangan",
+  ],
+  IrigatorIrigasi: [
+    "Tipe Irigator",
+    "Kode Irigator",
+    "Tahun Perolehan",
+    "Area",
+    "Kondisi Irigator",
+    "Panjang PE",
+    "Kecepatan Maksimal",
+    "Grade",
+    "Presure gauge ",
+    "Speed controller ",
+  ],
+};
 
 async function canDeleteEquipment(userId: string | null | undefined) {
   if (!userId) return false;
@@ -373,11 +406,13 @@ export async function GET(request: Request) {
     }
 
     let snapshot = await getMasterDataSnapshot(requestedYear);
+    let resetTargetApplied = false;
     if (!snapshot && requestedYear !== undefined && access) {
       const resetArchiveYear =
         await getCalibrationResetArchiveYear(requestedYear);
       if (resetArchiveYear !== null) {
         snapshot = await getMasterDataSnapshot(resetArchiveYear);
+        resetTargetApplied = snapshot !== null;
       }
     }
     if (!access && requestedYear !== undefined && !snapshot?.is_active) {
@@ -426,10 +461,18 @@ export async function GET(request: Request) {
         }
       }
     }
-    if (snapshot && !snapshot.is_active) {
+    if (snapshot && !snapshot.is_active && !resetTargetApplied) {
+      const equipmentRecords = equipmentRecordsFromSnapshot(snapshot, "PG1");
       return areaScopedEquipmentResponse(
         [
-          ...equipmentRecordsFromSnapshot(snapshot, "PG1"),
+          ...equipmentRecords.map((record) =>
+            resetTargetApplied && record.type === "Engine"
+              ? {
+                  ...record,
+                  fields: { ...record.fields, Kalibrasi: "Belum" },
+                }
+              : record,
+          ),
           ...pipeRecordsFromWorkbook(snapshot.workbook_data),
         ],
         responseAreaScope,
@@ -442,27 +485,44 @@ export async function GET(request: Request) {
       `${equipmentSelect}
        ORDER BY e.source_sheet, e.source_row`,
     );
-    const activeResetArchiveYear = snapshot?.is_active
-      ? await getLatestAppliedCalibrationResetArchiveYear()
+    const activeResetYear = snapshot?.is_active
+      ? await getLatestAppliedCalibrationResetYear()
       : null;
+    const currentMasterData = resetTargetApplied
+      ? await getMasterDataSnapshot()
+      : snapshot;
     const databaseEquipmentRecords = result.rows.map(toEquipmentRecord);
-    const equipmentRecords =
-      snapshot && activeResetArchiveYear !== snapshot.dataset_year
+    const calibrationResetApplied =
+      resetTargetApplied ||
+      (snapshot?.is_active === true &&
+        activeResetYear !== null &&
+        activeResetYear >= snapshot.dataset_year);
+    const currentEquipmentRecords = calibrationResetApplied
+      ? databaseEquipmentRecords.map((record) =>
+          record.type === "Engine"
+            ? {
+                ...record,
+                fields: { ...record.fields, Kalibrasi: "Belum" },
+              }
+            : record,
+        )
+      : snapshot
         ? applyCalibrationStatusFromWorkbook(
             databaseEquipmentRecords,
             snapshot.workbook_data,
           )
-        : databaseEquipmentRecords;
-    const datasetPipeRecords = snapshot
-      ? pipeRecordsFromWorkbook(snapshot.workbook_data)
+        : databaseEquipmentRecords.filter(
+            (record) => record.sheet !== "PipaIrigasi",
+          );
+    const datasetPipeRecords = currentMasterData
+      ? pipeRecordsFromWorkbook(currentMasterData.workbook_data)
       : [];
-    const pipeRecords = mergePipeRecords(
-      datasetPipeRecords,
-      await getStoredPipeRecords(),
-    );
+    const pipeRecords = currentMasterData
+      ? mergePipeRecords(datasetPipeRecords, await getStoredPipeRecords())
+      : [];
 
     return areaScopedEquipmentResponse(
-      [...equipmentRecords, ...pipeRecords],
+      [...currentEquipmentRecords, ...pipeRecords],
       responseAreaScope,
       canDeleteRecords,
     );
@@ -487,11 +547,29 @@ export async function POST(request: Request) {
       );
     }
 
+    if (access.areaScope !== "PG1") {
+      return NextResponse.json(
+        { error: "Hanya pengguna dengan otoritas PG1 yang dapat menambahkan unit." },
+        { status: 403 },
+      );
+    }
+
     const requestedRecord = parseRecord(await request.json());
 
     if (!requestedRecord) {
       return NextResponse.json(
         { error: "Format data aset tidak valid." },
+        { status: 400 },
+      );
+    }
+
+    if (
+      REQUIRED_UNIT_FIELDS[requestedRecord.sheet]?.some(
+        (field) => !requestedRecord.fields[field]?.trim(),
+      )
+    ) {
+      return NextResponse.json(
+        { error: "Semua kolom data unit wajib diisi." },
         { status: 400 },
       );
     }
@@ -780,6 +858,8 @@ export async function PUT(request: Request) {
         const existingRecord = existing.rows[0];
         const codeField =
           record.sheet === "EngineIrigasi" ? "Kode Engine" : "Kode Irigator";
+        const typeField =
+          record.sheet === "EngineIrigasi" ? "Tipe Engine" : "Tipe Irigator";
 
         if (
           record.code !== existingRecord.code ||
@@ -788,6 +868,17 @@ export async function PUT(request: Request) {
           await client.query("ROLLBACK");
           return NextResponse.json(
             { error: "Kode Engine atau Irigator tidak dapat diubah oleh pengguna area." },
+            { status: 403 },
+          );
+        }
+
+        if (
+          record.fields[typeField] !==
+          existingRecord.source_fields?.[typeField]
+        ) {
+          await client.query("ROLLBACK");
+          return NextResponse.json(
+            { error: "Tipe Engine atau Irigator tidak dapat diubah oleh pengguna area." },
             { status: 403 },
           );
         }

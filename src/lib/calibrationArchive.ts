@@ -69,8 +69,9 @@ export async function getCalibrationArchive(year: number) {
   const result = await db.query<{
     status_records: unknown;
     calibration_records: unknown;
+    archived_at: string;
   }>(
-    `SELECT status_records, calibration_records
+    `SELECT status_records, calibration_records, archived_at::text AS archived_at
      FROM public.irrigation_calibration_year_archives
      WHERE archive_year = $1`,
     [year],
@@ -88,6 +89,18 @@ export async function getLatestAppliedCalibrationResetArchiveYear() {
      LIMIT 1`,
   );
   return result.rows[0]?.archive_year ?? null;
+}
+
+export async function getLatestAppliedCalibrationResetYear() {
+  await ensureCalibrationArchiveTable();
+  const result = await db.query<{ reset_year: number }>(
+    `SELECT reset_year
+     FROM public.irrigation_calibration_year_archives
+     WHERE reset_applied = TRUE
+     ORDER BY archived_at DESC, archive_year DESC
+     LIMIT 1`,
+  );
+  return result.rows[0]?.reset_year ?? null;
 }
 
 export async function getCalibrationResetArchiveYear(resetYear: number) {

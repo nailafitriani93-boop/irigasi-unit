@@ -4,7 +4,7 @@ import { db } from "@/lib/db";
 import {
   ensureCalibrationArchiveTable,
   getCalibrationArchive,
-  getLatestAppliedCalibrationResetArchiveYear,
+  getLatestAppliedCalibrationResetYear,
 } from "@/lib/calibrationArchive";
 import {
   getCalibratedEngineCodes,
@@ -60,11 +60,6 @@ function requiredNumber(value: unknown, min = 0) {
   return Number.isFinite(parsed) && parsed >= min ? parsed : null;
 }
 
-function optionalNumber(value: unknown, min = 0) {
-  if (value === null || value === undefined || value === "") return null;
-  return requiredNumber(value, min) ?? undefined;
-}
-
 function isValidDate(value: string) {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
   const date = new Date(`${value}T00:00:00Z`);
@@ -85,12 +80,11 @@ function parseMeasurements(value: unknown): CalibrationMeasurement[] | null {
       item.timeSeconds,
       item.travelSecondsPerMeter,
     ];
-    const numbers: (number | null)[] = [];
+    const numbers: number[] = [];
 
     for (const entry of values) {
       if (entry === null || entry === "" || entry === undefined) {
-        numbers.push(null);
-        continue;
+        return null;
       }
 
       const parsedNumber = requiredNumber(entry);
@@ -99,22 +93,13 @@ function parseMeasurements(value: unknown): CalibrationMeasurement[] | null {
     }
 
     const [start, end, timeSeconds, travelSecondsPerMeter] = numbers;
-    const isEmpty = numbers.every((entry) => entry === null);
-    if (!isEmpty && numbers.some((entry) => entry === null)) return null;
-    if (
-      (timeSeconds !== null && timeSeconds <= 0) ||
-      (travelSecondsPerMeter !== null && travelSecondsPerMeter <= 0)
-    ) {
-      return null;
-    }
-    if (start !== null && end !== null && end < start) return null;
+    if (timeSeconds <= 0 || travelSecondsPerMeter <= 0) return null;
+    if (end < start) return null;
 
     parsed.push({ start, end, timeSeconds, travelSecondsPerMeter });
   }
 
-  return parsed.some((measurement) => measurement.start !== null)
-    ? parsed
-    : null;
+  return parsed;
 }
 
 function parseCalibration(value: unknown): CalibrationInput | null {
@@ -123,15 +108,14 @@ function parseCalibration(value: unknown): CalibrationInput | null {
   const calibrationDate = requiredText(value.calibrationDate);
   const engineCode = requiredText(value.engineCode);
   const irrigatorCode = requiredText(value.irrigatorCode);
-  const sourceLocation =
-    typeof value.sourceLocation === "string" ? value.sourceLocation.trim() : null;
-  const pipeCount = optionalNumber(value.pipeCount, 1);
-  const engineIrrigatorDistance = optionalNumber(value.engineIrrigatorDistance);
-  const irrigatorGunDistance = optionalNumber(value.irrigatorGunDistance);
-  const engineRpm = optionalNumber(value.engineRpm, 1);
-  const hosePressureBar = optionalNumber(value.hosePressureBar);
-  const nozzleSizeInch = optionalNumber(value.nozzleSizeInch, 0.01);
-  const fuelPerHour = optionalNumber(value.fuelPerHour);
+  const sourceLocation = requiredText(value.sourceLocation);
+  const pipeCount = requiredNumber(value.pipeCount, 1);
+  const engineIrrigatorDistance = requiredNumber(value.engineIrrigatorDistance);
+  const irrigatorGunDistance = requiredNumber(value.irrigatorGunDistance);
+  const engineRpm = requiredNumber(value.engineRpm, 1);
+  const hosePressureBar = requiredNumber(value.hosePressureBar);
+  const nozzleSizeInch = requiredNumber(value.nozzleSizeInch, 0.01);
+  const fuelPerHour = requiredNumber(value.fuelPerHour);
   const flowMeter = requiredText(value.flowMeter);
   const measurements = parseMeasurements(value.measurements);
 
@@ -140,15 +124,15 @@ function parseCalibration(value: unknown): CalibrationInput | null {
     !isValidDate(calibrationDate) ||
     !engineCode ||
     !irrigatorCode ||
-    sourceLocation === null ||
-    pipeCount === undefined ||
-    (pipeCount !== null && !Number.isInteger(pipeCount)) ||
-    engineIrrigatorDistance === undefined ||
-    irrigatorGunDistance === undefined ||
-    engineRpm === undefined ||
-    hosePressureBar === undefined ||
-    nozzleSizeInch === undefined ||
-    fuelPerHour === undefined ||
+    !sourceLocation ||
+    pipeCount === null ||
+    !Number.isInteger(pipeCount) ||
+    engineIrrigatorDistance === null ||
+    irrigatorGunDistance === null ||
+    engineRpm === null ||
+    hosePressureBar === null ||
+    nozzleSizeInch === null ||
+    fuelPerHour === null ||
     !flowMeter ||
     !["B,X1", "B,X10"].includes(flowMeter) ||
     !measurements
@@ -192,24 +176,47 @@ export async function GET(request: Request) {
         return NextResponse.json({ error: "Tahun kalibrasi tidak valid." }, { status: 400 });
       }
 
-      const latestResetArchiveYear =
-        await getLatestAppliedCalibrationResetArchiveYear();
-      const archive =
-        latestResetArchiveYear === year
-          ? null
-          : await getCalibrationArchive(year);
+      const archive = await getCalibrationArchive(year);
       if (archive) {
         if (!Array.isArray(archive.calibration_records)) {
           throw new Error(`Arsip kalibrasi tahun ${year} tidak valid.`);
         }
-        return NextResponse.json(
-          archive.calibration_records.filter(
-            (record) =>
-              isRecord(record) &&
-              (access.areaScope === "PG1" || record.area === access.areaScope),
-          ),
-          { headers: { "Cache-Control": "no-store" } },
+        const archivedRecords = archive.calibration_records.filter(
+          (record) =>
+            isRecord(record) &&
+            (access.areaScope === "PG1" || record.area === access.areaScope),
         );
+        const liveRecords = await db.query<Record<string, unknown>>(
+          `SELECT ${calibrationColumns}
+           FROM public.irrigation_calibrations
+           WHERE ($1 = 'PG1' OR area = $1)
+             AND calibration_date >= make_date($2, 1, 1)
+             AND calibration_date < make_date($2 + 1, 1, 1)
+           ORDER BY calibration_date DESC, id DESC`,
+          [access.areaScope, year],
+        );
+        const recordsById = new Map<string, Record<string, unknown>>();
+        archivedRecords.forEach((record, index) => {
+          recordsById.set(
+            typeof record.id === "string" ? record.id : `archive-${index}`,
+            record,
+          );
+        });
+        liveRecords.rows.forEach((record) => {
+          recordsById.set(String(record.id), record);
+        });
+        const records = [...recordsById.values()].sort(
+          (first, second) =>
+            String(second.calibrationDate).localeCompare(
+              String(first.calibrationDate),
+            ) ||
+            String(second.createdAt ?? "").localeCompare(
+              String(first.createdAt ?? ""),
+            ),
+        );
+        return NextResponse.json(records, {
+          headers: { "Cache-Control": "no-store" },
+        });
       }
 
       const result = await db.query(
@@ -218,8 +225,7 @@ export async function GET(request: Request) {
          WHERE ($1 = 'PG1' OR area = $1)
            AND calibration_date >= make_date($2, 1, 1)
            AND calibration_date < make_date($2 + 1, 1, 1)
-         ORDER BY calibration_date DESC, id DESC
-         LIMIT 200`,
+         ORDER BY calibration_date DESC, id DESC`,
         [access.areaScope, year],
       );
       return NextResponse.json(result.rows, {
@@ -231,8 +237,7 @@ export async function GET(request: Request) {
       `SELECT ${calibrationColumns}
        FROM public.irrigation_calibrations
        WHERE ($1 = 'PG1' OR area = $1)
-       ORDER BY calibration_date DESC, id DESC
-       LIMIT 200`,
+       ORDER BY calibration_date DESC, id DESC`,
       [access.areaScope],
     );
 
@@ -271,34 +276,71 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: "Data kalibrasi tidak lengkap atau tidak valid." }, { status: 400 });
     }
 
+    const normalizedEngineCode = input.engineCode.trim().toUpperCase();
     const engineResult = await db.query<{
+      engine_code: string;
       area_name: string | null;
       source_fields: Record<string, string | undefined> | null;
     }>(
-      `SELECT area_name, source_fields
+      `SELECT code AS engine_code, area_name, source_fields
        FROM public.equipment
        WHERE source_sheet = 'EngineIrigasi'
-         AND code = $1
+         AND UPPER(BTRIM(code)) = $1
          AND ($2 = 'PG1' OR area_name = $2)
        LIMIT 1`,
-      [input.engineCode, access.areaScope],
+      [normalizedEngineCode, access.areaScope],
     );
     const engine = engineResult.rows[0];
     if (!engine?.area_name || !isAreaScope(engine.area_name) || engine.area_name === "PG1") {
       return NextResponse.json({ error: "Engine tidak ditemukan dalam cakupan area akun." }, { status: 404 });
     }
 
-    const normalizedEngineCode = input.engineCode.trim().toUpperCase();
+    const engineCode = engine.engine_code.trim();
     const masterData = await getMasterDataSnapshot();
-    const activeResetArchiveYear = masterData
-      ? await getLatestAppliedCalibrationResetArchiveYear()
+    const latestYear = await db.query<{ year: number | null }>(
+      `SELECT MAX(year_value)::integer AS year
+       FROM (
+         SELECT dataset_year AS year_value
+         FROM public.irrigation_master_data_versions
+         UNION ALL
+         SELECT EXTRACT(YEAR FROM calibration_date)::integer
+         FROM public.irrigation_calibrations
+         UNION ALL
+         SELECT archive_year
+         FROM public.irrigation_calibration_year_archives
+         UNION ALL
+         SELECT reset_year
+         FROM public.irrigation_calibration_year_archives
+         WHERE reset_applied = TRUE
+       ) AS available_years`,
+    );
+    const currentYear =
+      latestYear.rows[0]?.year ?? masterData?.dataset_year ?? null;
+    const calibrationYear = Number(input.calibrationDate.slice(0, 4));
+    if (currentYear === null || calibrationYear !== currentYear) {
+      return NextResponse.json(
+        {
+          error:
+            currentYear === null
+              ? "Tahun data aktif tidak ditemukan."
+              : `Kalibrasi hanya dapat ditambahkan untuk tahun aktif ${currentYear}.`,
+        },
+        { status: 409 },
+      );
+    }
+
+    const activeResetYear = masterData
+      ? await getLatestAppliedCalibrationResetYear()
       : null;
+    const calibrationResetApplied =
+      activeResetYear === calibrationYear;
     const masterCalibratedCodes =
-      masterData && activeResetArchiveYear !== masterData.dataset_year
+      masterData && !calibrationResetApplied
         ? getCalibratedEngineCodes(masterData.workbook_data)
         : null;
     if (
-      engine.source_fields?.["Kalibrasi"]?.trim().toLowerCase() === "sudah" ||
+      (!calibrationResetApplied &&
+        engine.source_fields?.["Kalibrasi"]?.trim().toLowerCase() === "sudah") ||
       masterCalibratedCodes?.has(normalizedEngineCode)
     ) {
       return NextResponse.json(
@@ -307,15 +349,19 @@ export async function POST(request: Request) {
       );
     }
 
-    const irrigatorResult = await db.query(
-      `SELECT 1
+    const irrigatorResult = await db.query<{ irrigator_code: string }>(
+      `SELECT code AS irrigator_code
        FROM public.equipment
        WHERE source_sheet = 'IrigatorIrigasi'
-         AND code = $1
+         AND UPPER(BTRIM(code)) = $1
          AND area_name = $2
          AND ($3 = 'PG1' OR area_name = $3)
        LIMIT 1`,
-      [input.irrigatorCode, engine.area_name, access.areaScope],
+      [
+        input.irrigatorCode.trim().toUpperCase(),
+        engine.area_name,
+        access.areaScope,
+      ],
     );
     if (!irrigatorResult.rowCount) {
       return NextResponse.json(
@@ -323,6 +369,7 @@ export async function POST(request: Request) {
         { status: 404 },
       );
     }
+    const irrigatorCode = irrigatorResult.rows[0].irrigator_code.trim();
 
     const source = engine.source_fields?.["Sumber Air"]?.trim();
     if (!source || !["Deep Well", "Reservoir"].includes(source)) {
@@ -340,7 +387,7 @@ export async function POST(request: Request) {
       await client.query("BEGIN");
       await client.query(
         "SELECT pg_advisory_xact_lock(827341923, hashtext(upper(trim($1))))",
-        [input.engineCode],
+        [normalizedEngineCode],
       );
       const previousCalibration = await client.query<{ calibrated: boolean }>(
         `SELECT
@@ -348,8 +395,19 @@ export async function POST(request: Request) {
              SELECT 1
              FROM public.irrigation_calibrations
              WHERE UPPER(BTRIM(engine_code)) = $1
+               AND (
+                 $2::boolean = FALSE
+                 OR (
+                   calibration_date >= make_date($3::integer, 1, 1)
+                   AND calibration_date < make_date($3::integer + 1, 1, 1)
+                 )
+               )
            ) AS calibrated`,
-        [normalizedEngineCode],
+        [
+          normalizedEngineCode,
+          calibrationResetApplied,
+          Number(input.calibrationDate.slice(0, 4)),
+        ],
       );
       if (previousCalibration.rows[0]?.calibrated) {
         await client.query("ROLLBACK");
@@ -365,12 +423,13 @@ export async function POST(request: Request) {
         `SELECT source_fields->>'Kalibrasi' AS calibration_status
          FROM public.equipment
          WHERE source_sheet = 'EngineIrigasi'
-           AND code = $1
+           AND UPPER(BTRIM(code)) = $1
            AND area_name = $2
          FOR UPDATE`,
-        [input.engineCode, engine.area_name],
+        [normalizedEngineCode, engine.area_name],
       );
       if (
+        !calibrationResetApplied &&
         lockedEngine.rows[0]?.calibration_status?.trim().toLowerCase() ===
         "sudah"
       ) {
@@ -396,9 +455,9 @@ export async function POST(request: Request) {
          RETURNING ${calibrationColumns}`,
         [
           input.calibrationDate,
-          input.engineCode,
+          engineCode,
           engine.area_name,
-          input.irrigatorCode,
+          irrigatorCode,
           source,
           input.sourceLocation,
           input.pipeCount,
@@ -425,9 +484,9 @@ export async function POST(request: Request) {
          ),
          updated_at = NOW()
          WHERE source_sheet = 'EngineIrigasi'
-           AND code = $1
+           AND UPPER(BTRIM(code)) = $1
            AND area_name = $2`,
-        [input.engineCode, engine.area_name],
+        [normalizedEngineCode, engine.area_name],
       );
       if (!equipmentUpdate.rowCount) {
         throw new Error("Engine tidak ditemukan saat memperbarui status kalibrasi.");

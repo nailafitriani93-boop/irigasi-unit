@@ -5,10 +5,13 @@ import { useTranslations } from "next-intl";
 import {
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from "react";
 import { Modal } from "@/components/ui/modal";
-import CalibrationForm from "@/components/calibration/CalibrationForm";
+import CalibrationForm, {
+  CalibrationDropdown,
+} from "@/components/calibration/CalibrationForm";
 import {
   ArrowLeft,
   ClipboardCheck,
@@ -38,7 +41,10 @@ type CalibrationHistoryRecord = {
   results: { flowM3PerHour: number };
 };
 
-type StatusFilter = "all" | "calibrated" | "not-calibrated";
+type StatusFilter = "calibrated" | "not-calibrated";
+
+const CALIBRATION_STATUS_YEAR_KEY = "irrigation-calibration-status-year";
+const CALIBRATION_STATUS_YEAR_EVENT = "ggf-calibration-status-year-changed";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -81,16 +87,29 @@ function responseError(value: unknown, fallback: string) {
     : fallback;
 }
 
+function persistCalibrationStatusYear(year: number | null) {
+  if (year === null) {
+    window.localStorage.removeItem(CALIBRATION_STATUS_YEAR_KEY);
+  } else {
+    window.localStorage.setItem(CALIBRATION_STATUS_YEAR_KEY, String(year));
+  }
+  window.dispatchEvent(new Event(CALIBRATION_STATUS_YEAR_EVENT));
+}
+
 export default function CalibrationStatus() {
   const t = useTranslations("calibration");
   const [engines, setEngines] = useState<EquipmentRecord[]>([]);
   const [history, setHistory] = useState<CalibrationHistoryRecord[]>([]);
   const [archiveYears, setArchiveYears] = useState<number[]>([]);
+  const [resetYears, setResetYears] = useState<number[]>([]);
+  const [resetAvailableYears, setResetAvailableYears] = useState<number[]>([]);
   const [currentYear, setCurrentYear] = useState<number | null>(null);
+  const currentYearRef = useRef<number | null>(null);
   const [selectedYear, setSelectedYear] = useState<number | null>(null);
   const [canReset, setCanReset] = useState(false);
   const [search, setSearch] = useState("");
-  const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
+  const [statusFilter, setStatusFilter] =
+    useState<StatusFilter>("not-calibrated");
   const [isLoading, setIsLoading] = useState(true);
   const [isResetting, setIsResetting] = useState(false);
   const [loadError, setLoadError] = useState("");
@@ -129,6 +148,14 @@ export default function CalibrationStatus() {
           !result.years.every(
             (year) => Number.isInteger(year) && typeof year === "number",
           ) ||
+          !Array.isArray(result.resetYears) ||
+          !result.resetYears.every(
+            (year) => Number.isInteger(year) && typeof year === "number",
+          ) ||
+          !Array.isArray(result.resetAvailableYears) ||
+          !result.resetAvailableYears.every(
+            (year) => Number.isInteger(year) && typeof year === "number",
+          ) ||
           typeof result.canReset !== "boolean"
         ) {
           throw new Error(t("loadError"));
@@ -137,8 +164,40 @@ export default function CalibrationStatus() {
           (year): year is number =>
             typeof year === "number" && Number.isInteger(year),
         );
+        const loadedResetYears = result.resetYears.filter(
+          (year): year is number =>
+            typeof year === "number" && Number.isInteger(year),
+        );
+        const loadedResetAvailableYears = result.resetAvailableYears.filter(
+          (year): year is number =>
+            typeof year === "number" && Number.isInteger(year),
+        );
         const loadedCurrentYear = result.currentYear;
         const loadedDefaultYear = result.defaultYear;
+        const storedYearValue = window.localStorage.getItem(
+          CALIBRATION_STATUS_YEAR_KEY,
+        );
+        const storedYear =
+          storedYearValue === null ? null : Number(storedYearValue);
+        const activeYearChanged =
+          currentYearRef.current !== null &&
+          loadedCurrentYear !== null &&
+          currentYearRef.current !== loadedCurrentYear;
+        const preferredYear =
+          !activeYearChanged &&
+          storedYear !== null &&
+          Number.isInteger(storedYear) &&
+          years.includes(storedYear)
+            ? storedYear
+            : loadedDefaultYear;
+        if (loadedResetYears.some((year) => !years.includes(year))) {
+          throw new Error(t("loadError"));
+        }
+        if (
+          loadedResetAvailableYears.some((year) => !years.includes(year))
+        ) {
+          throw new Error(t("loadError"));
+        }
         if (
           loadedCurrentYear !== null &&
           !years.includes(loadedCurrentYear)
@@ -154,12 +213,12 @@ export default function CalibrationStatus() {
         if (!cancelled) {
           setCurrentYear(loadedCurrentYear);
           setArchiveYears(years);
+          setResetYears(loadedResetYears);
+          setResetAvailableYears(loadedResetAvailableYears);
+          currentYearRef.current = loadedCurrentYear;
           setCanReset(result.canReset);
-          setSelectedYear((year) =>
-            year !== null && years.includes(year)
-              ? year
-              : loadedDefaultYear,
-          );
+          setSelectedYear(preferredYear);
+          persistCalibrationStatusYear(preferredYear);
           setLoadError("");
         }
       } catch (error) {
@@ -174,10 +233,12 @@ export default function CalibrationStatus() {
     void loadArchiveYears();
     const handleMasterDataUpdate = () => void loadArchiveYears();
     window.addEventListener("ggf-master-data-updated", handleMasterDataUpdate);
+    window.addEventListener("focus", handleMasterDataUpdate);
 
     return () => {
       cancelled = true;
       window.removeEventListener("ggf-master-data-updated", handleMasterDataUpdate);
+      window.removeEventListener("focus", handleMasterDataUpdate);
     };
   }, [t]);
 
@@ -254,7 +315,6 @@ export default function CalibrationStatus() {
     return engines
       .filter((engine) => {
         const matchesStatus =
-          statusFilter === "all" ||
           (statusFilter === "calibrated" && engine.isCalibrated) ||
           (statusFilter === "not-calibrated" && !engine.isCalibrated);
         const matchesSearch =
@@ -265,9 +325,12 @@ export default function CalibrationStatus() {
 
         return matchesStatus && matchesSearch;
       })
-      .sort((a, b) => a.sourceRow - b.sourceRow);
+      .sort((a, b) => a.code.localeCompare(b.code));
   }, [engines, search, statusFilter]);
 
+  const isSelectedYearReset =
+    selectedYear !== null &&
+    (selectedYear === currentYear || resetYears.includes(selectedYear));
   const calibratedCount = engines.filter((engine) => engine.isCalibrated).length;
   const notCalibratedCount = engines.length - calibratedCount;
   const statusSummaryCards: {
@@ -276,12 +339,6 @@ export default function CalibrationStatus() {
     count: number;
     Icon: typeof ClipboardCheck;
   }[] = [
-    {
-      value: "all",
-      label: t("allStatuses"),
-      count: engines.length,
-      Icon: ClipboardCheck,
-    },
     {
       value: "calibrated",
       label: t("calibrated"),
@@ -297,9 +354,14 @@ export default function CalibrationStatus() {
   ];
 
   const resetCalibrationYear = async () => {
-    if (currentYear === null) return;
-    const archiveYear = currentYear;
-    const resetYear = currentYear + 1;
+    if (
+      selectedYear === null ||
+      !resetAvailableYears.includes(selectedYear)
+    ) {
+      return;
+    }
+    const archiveYear = selectedYear;
+    const resetYear = archiveYear + 1;
     if (
       !window.confirm(
         t("confirmYearlyReset", { archiveYear, resetYear }),
@@ -314,6 +376,8 @@ export default function CalibrationStatus() {
     try {
       const response = await fetch("/api/irrigation-calibration-archive", {
         method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ year: archiveYear }),
       });
       const result: unknown = await response.json();
       if (!response.ok) {
@@ -331,12 +395,17 @@ export default function CalibrationStatus() {
       const resetYear = result.resetYear;
       setArchiveMessage(t("resetSuccess", { year: archivedYear }));
       setSelectedYear(resetYear);
+      persistCalibrationStatusYear(resetYear);
       setArchiveYears((years) =>
         [...new Set([resetYear, archivedYear, ...years])]
           .sort((a, b) => b - a),
       );
+      setResetYears((years) =>
+        [...new Set([resetYear, ...years.filter((year) => year !== archiveYear)])]
+          .sort((a, b) => b - a),
+      );
       setSearch("");
-      setStatusFilter("all");
+      setStatusFilter("not-calibrated");
       setEngines([]);
       setHistory([]);
       window.dispatchEvent(new Event("ggf-master-data-updated"));
@@ -449,42 +518,33 @@ export default function CalibrationStatus() {
                   className="h-9 w-full rounded-lg border border-gray-300 bg-white ps-9 pe-3 text-xs text-gray-800 outline-none transition focus:border-success-500 focus:ring-2 focus:ring-success-500/10 dark:border-gray-700 dark:bg-gray-900 dark:text-gray-100"
                 />
               </label>
-              <label className="relative">
-                <span className="sr-only">{t("filterYear")}</span>
-                <CalendarDays
-                  size={15}
-                  aria-hidden="true"
-                  className="pointer-events-none absolute start-2.5 top-1/2 -translate-y-1/2 text-gray-400"
-                />
-                <select
-                  aria-label={t("filterYear")}
-                  value={selectedYear ?? ""}
-                  onChange={(event) => {
-                    setSelectedYear(
-                      event.target.value ? Number(event.target.value) : null,
-                    );
+              <div className="min-w-32">
+                <CalibrationDropdown
+                  value={selectedYear?.toString() ?? ""}
+                  options={archiveYears.map((year) => ({
+                    value: year.toString(),
+                    label: `${year}${year === currentYear ? ` (${t("currentYear")})` : ""}`,
+                  }))}
+                  placeholder={t("filterYear")}
+                  label={t("filterYear")}
+                  disabled={archiveYears.length === 0}
+                  className="h-9 min-w-32 rounded-lg border border-gray-300 bg-white px-3 text-xs text-gray-800 outline-none transition focus:border-success-500 focus:ring-2 focus:ring-success-500/10 disabled:cursor-not-allowed dark:border-gray-700 dark:bg-gray-900 dark:text-gray-100"
+                  onChange={(value) => {
+                    const year = value ? Number(value) : null;
+                    setSelectedYear(year);
+                    persistCalibrationStatusYear(year);
                     setArchiveMessage("");
                   }}
-                  disabled={archiveYears.length === 0}
-                  className="h-9 min-w-32 rounded-lg border border-gray-300 bg-white ps-8 pe-2 text-xs text-gray-800 outline-none transition focus:border-success-500 focus:ring-2 focus:ring-success-500/10 disabled:cursor-not-allowed dark:border-gray-700 dark:bg-gray-900 dark:text-gray-100"
-                >
-                  <option value="">{t("filterYear")}</option>
-                  {archiveYears.map((year) => (
-                    <option key={year} value={year}>
-                      {year}
-                      {year === currentYear ? ` (${t("currentYear")})` : ""}
-                    </option>
-                  ))}
-                </select>
-              </label>
+                />
+              </div>
               {canReset && (
                 <button
                   type="button"
                   onClick={() => void resetCalibrationYear()}
                   disabled={
                     isResetting ||
-                    currentYear === null ||
-                    selectedYear !== currentYear
+                    selectedYear === null ||
+                    !resetAvailableYears.includes(selectedYear)
                   }
                   className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-warning-300 bg-white px-2.5 text-xs font-semibold text-warning-700 shadow-theme-xs transition hover:bg-warning-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-warning-800 dark:bg-gray-900 dark:text-warning-400 dark:hover:bg-warning-500/10"
                 >
@@ -500,7 +560,8 @@ export default function CalibrationStatus() {
                 type="button"
                 aria-haspopup="dialog"
                 onClick={() => setIsCalibrationFormOpen(true)}
-                className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-success-700 px-3 text-xs font-semibold text-white shadow-theme-xs transition hover:bg-success-800"
+                disabled={selectedYear === null || selectedYear !== currentYear}
+                className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-success-700 px-3 text-xs font-semibold text-white shadow-theme-xs transition hover:bg-success-800 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 <ClipboardCheck size={14} aria-hidden="true" />
                 {t("openForm")}
@@ -621,7 +682,7 @@ export default function CalibrationStatus() {
                     <th scope="col" className="px-1.5 py-2 text-start font-semibold">{t("calibrationStatus")}</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-gray-100 dark:divide-gray-800">
+                <tbody className="divide-y divide-gray-100 font-sans text-xs dark:divide-gray-800">
                   {filteredEngines.map((engine) => (
                     <tr
                       key={engine.sourceRow}
@@ -639,12 +700,22 @@ export default function CalibrationStatus() {
                       <td className="break-words px-1.5 py-2 text-gray-600 dark:text-gray-300">
                         {engine.area || "—"}
                       </td>
-                      <td className="break-words px-1.5 py-2 tabular-nums text-gray-600 dark:text-gray-300">
-                        {engine.fields["Solar /Jam (L)"] ?? "—"}
+                      <td className="break-words px-1.5 py-2 text-start text-gray-600 dark:text-gray-300">
+                        <span className="inline-grid">
+                          <span
+                            aria-hidden="true"
+                            className="invisible col-start-1 row-start-1 whitespace-nowrap font-dashboard text-[11px] font-semibold uppercase tracking-wide"
+                          >
+                            {t("fuelPerHour")}
+                          </span>
+                          <span className="col-start-1 row-start-1 text-end tabular-nums">
+                            {engine.fields["Solar /Jam (L)"] ?? "—"}
+                          </span>
+                        </span>
                       </td>
                       <td className="break-words px-1.5 py-2">
                         <span
-                          className={`inline-flex max-w-full rounded-full px-1.5 py-0.5 text-[9px] font-medium ${
+                          className={`inline-flex max-w-full rounded-full px-1.5 py-0.5 text-[10px] font-medium ${
                             engine.isCalibrated
                               ? "bg-success-50 text-success-700 dark:bg-success-500/10 dark:text-success-400"
                               : "bg-warning-50 text-warning-700 dark:bg-warning-500/10 dark:text-warning-400"
@@ -684,15 +755,15 @@ export default function CalibrationStatus() {
             <div className="overflow-x-auto">
               <table className="w-full min-w-[640px] text-start text-sm">
                 <thead>
-                  <tr className="border-b border-gray-200 bg-gray-50 text-xs uppercase tracking-wide text-gray-500 dark:border-gray-800 dark:bg-gray-800/70 dark:text-gray-400">
-                    <th scope="col" className="px-5 py-3 font-semibold">{t("historyDate")}</th>
-                    <th scope="col" className="px-5 py-3 font-semibold">{t("historyEngine")}</th>
-                    <th scope="col" className="px-5 py-3 font-semibold">{t("historyArea")}</th>
-                    <th scope="col" className="px-5 py-3 font-semibold">{t("historyIrrigator")}</th>
-                    <th scope="col" className="px-5 py-3 font-semibold">{t("historyFlow")}</th>
+                  <tr className="border-b border-gray-200 bg-gray-50 text-[10px] text-start uppercase tracking-wide text-gray-500 dark:border-gray-800 dark:bg-gray-800/70 dark:text-gray-400">
+                    <th scope="col" className="px-5 py-3 text-start font-semibold">{t("historyDate")}</th>
+                    <th scope="col" className="px-5 py-3 text-start font-semibold">{t("historyEngine")}</th>
+                    <th scope="col" className="px-5 py-3 text-start font-semibold">{t("historyArea")}</th>
+                    <th scope="col" className="px-5 py-3 text-start font-semibold">{t("historyIrrigator")}</th>
+                    <th scope="col" className="px-5 py-3 text-start font-semibold">{t("historyFlow")}</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-gray-100 dark:divide-gray-800">
+                <tbody className="divide-y divide-gray-100 font-sans text-[10px] dark:divide-gray-800">
                   {history.map((record) => (
                     <tr
                       key={record.id}
@@ -745,7 +816,23 @@ export default function CalibrationStatus() {
             </h2>
             <CalibrationForm
               embedded
-              onSaved={() => {
+              initialCalibrationYear={
+                isSelectedYearReset ? selectedYear ?? undefined : undefined
+              }
+              onSaved={(calibrationDate) => {
+                const calibrationYear = Number(calibrationDate.slice(0, 4));
+                setArchiveYears((years) =>
+                  years.includes(calibrationYear)
+                    ? years
+                    : [...years, calibrationYear].sort((a, b) => b - a),
+                );
+                setResetAvailableYears((years) =>
+                  years.includes(calibrationYear)
+                    ? years
+                    : [...years, calibrationYear].sort((a, b) => b - a),
+                );
+                setSelectedYear(calibrationYear);
+                persistCalibrationStatusYear(calibrationYear);
                 setIsCalibrationFormOpen(false);
                 setCalibrationSaveMessage(t("saveSuccess"));
               }}

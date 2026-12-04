@@ -187,6 +187,34 @@ function formatNumberWithThousandsSeparator(value: string | undefined) {
   return `${numberParts[1].replace(/\B(?=(\d{3})+(?!\d))/g, ",")}${numberParts[2] ?? ""}`;
 }
 
+interface NumericValueUnderHeaderProps {
+  compactHeader?: boolean;
+  header: string;
+  value: string;
+}
+
+function NumericValueUnderHeader({
+  compactHeader = false,
+  header,
+  value,
+}: NumericValueUnderHeaderProps) {
+  return (
+    <span className="inline-grid">
+      <span
+        aria-hidden="true"
+        className={`invisible col-start-1 row-start-1 whitespace-nowrap font-dashboard ${
+          compactHeader ? "text-[8px]" : "text-[9px]"
+        } font-semibold uppercase tracking-wide`}
+      >
+        {header}
+      </span>
+      <span className="col-start-1 row-start-1 text-end tabular-nums">
+        {value}
+      </span>
+    </span>
+  );
+}
+
 function excelNumberCell(
   value: string | undefined,
   thousandsSeparated = false,
@@ -457,6 +485,9 @@ export default function MasterUnitTable() {
   const [draftFields, setDraftFields] = useState<
     Record<string, string | undefined>
   >({});
+  const [initialDraftFields, setInitialDraftFields] = useState<
+    Record<string, string | undefined>
+  >({});
   const [formMode, setFormMode] = useState<EquipmentFormMode>("view");
   const [isSaving, setIsSaving] = useState(false);
   const [isDeleting, setIsDeleting] = useState(false);
@@ -620,8 +651,18 @@ export default function MasterUnitTable() {
     ...(areaScope && areaScope !== "PG1" ? { Area: areaScope } : {}),
   });
 
+  const hasUnsavedEditChanges =
+    formMode === "edit" &&
+    Object.keys({ ...initialDraftFields, ...draftFields }).some(
+      (field) =>
+        (initialDraftFields[field] ?? "") !== (draftFields[field] ?? ""),
+    );
+  const confirmDiscardEditChanges = () =>
+    !hasUnsavedEditChanges || window.confirm(t("confirmDiscardChanges"));
+
   const closeForm = () => {
     if (isSaving || isDeleting) return;
+    if (!confirmDiscardEditChanges()) return;
     setActiveRecord(null);
     setFormMode("view");
     setFormError("");
@@ -633,7 +674,7 @@ export default function MasterUnitTable() {
     setSuccessMessage("");
     setActiveRecord(record);
     setActiveSheet(sheet);
-    setDraftFields({
+    const fields = {
       ...record.fields,
       ...(sheet === "EngineIrigasi"
         ? { "Kode Engine": record.code }
@@ -650,7 +691,9 @@ export default function MasterUnitTable() {
             ),
           }
         : {}),
-    });
+    };
+    setDraftFields(fields);
+    setInitialDraftFields(fields);
     setFormMode("edit");
     setFormError("");
   };
@@ -659,19 +702,23 @@ export default function MasterUnitTable() {
     setSuccessMessage("");
     setActiveRecord(null);
     setActiveSheet("EngineIrigasi");
-    setDraftFields(createDraftFields("EngineIrigasi"));
+    const fields = createDraftFields("EngineIrigasi");
+    setDraftFields(fields);
+    setInitialDraftFields(fields);
     setFormMode("create");
     setFormError("");
   };
 
   const changeSheet = (sheet: EquipmentSheet) => {
     setActiveSheet(sheet);
-    setDraftFields(createDraftFields(sheet));
+    const fields = createDraftFields(sheet);
+    setDraftFields(fields);
+    setInitialDraftFields(fields);
   };
 
   const saveRecord = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    const recordFields =
+    const recordFields: Record<string, string | undefined> =
       activeSheet === "PipaIrigasi"
         ? normalizePipeFields(draftFields)
         : draftFields;
@@ -686,6 +733,17 @@ export default function MasterUnitTable() {
     }
     if (!record.area || !AREA_OPTIONS.includes(record.area)) {
       setFormError(t("requiredArea"));
+      return;
+    }
+    if (
+      formMode === "create" &&
+      (activeSheet === "EngineIrigasi" ||
+        activeSheet === "IrigatorIrigasi") &&
+      Object.keys(NEW_RECORD_FIELDS[activeSheet]).some(
+        (field) => !recordFields[field]?.trim(),
+      )
+    ) {
+      setFormError(t("requiredFields"));
       return;
     }
     if (activeSheet === "PipaIrigasi" && !record.code.trim()) {
@@ -1089,152 +1147,148 @@ export default function MasterUnitTable() {
           </p>
         ) : null}
         <section className="flex min-h-0 flex-1 flex-col overflow-clip rounded-2xl border border-gray-200 bg-white shadow-theme-sm dark:border-gray-800 dark:bg-gray-900">
-          <div className="shrink-0 border-b border-gray-200 bg-gray-50 px-4 py-4 dark:border-gray-800 dark:bg-gray-900 sm:px-5">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <p className="text-sm font-semibold text-gray-800 dark:text-white">
-                {t("showing")}{" "}
-                <span className="text-success-700 dark:text-success-400">
-                  {filteredRecords.length}
-                </span>{" "}
-                {t("of")} {records.length} {t("unit")}
-              </p>
-              <div className="flex flex-wrap items-center gap-2">
-                <label className="block">
-                  <span className="sr-only">{t("downloadFilter")}</span>
-                  <UnitDropdown
-                    value={exportSheetFilter}
-                    options={[
-                      { value: "all", label: t("allData") },
-                      { value: "EngineIrigasi", label: t("engine") },
-                      { value: "IrigatorIrigasi", label: t("irrigator") },
-                      { value: "PipaIrigasi", label: t("pipe") },
-                    ]}
-                    disabled={false}
-                    className="h-9 rounded-lg border border-gray-300 bg-white px-3 text-xs text-gray-900 outline-none transition focus:border-success-500 focus:ring-2 focus:ring-success-500/20 dark:border-gray-700 dark:bg-gray-900 dark:text-white"
-                    placeholder={t("allData")}
-                    ariaLabel={t("downloadFilter")}
-                    onChange={(value) => {
-                      if (
-                        value === "all" ||
-                        value === "EngineIrigasi" ||
-                        value === "IrigatorIrigasi" ||
-                        value === "PipaIrigasi"
-                      ) {
-                        setExportSheetFilter(value);
-                      }
-                    }}
-                  />
-                </label>
-                <button
-                  type="button"
-                  onClick={downloadExcel}
-                  disabled={exportRecords.length === 0}
-                  className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-success-200 bg-white px-3 text-xs font-semibold text-success-700 shadow-theme-xs transition hover:bg-success-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-success-600 disabled:cursor-not-allowed disabled:opacity-50 dark:border-success-800 dark:bg-gray-900 dark:text-success-400 dark:hover:bg-success-500/10"
-                >
-                  <Download size={14} aria-hidden="true" />
-                  {t("downloadExcel")}
-                </button>
-                {areaScope !== null && (
+          <div className="shrink-0 border-b border-gray-200 bg-gray-50 px-4 pt-4 pb-2 dark:border-gray-800 dark:bg-gray-900 sm:px-5">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="min-w-0 flex-1">
+                <p className="text-sm font-semibold text-gray-800 dark:text-white">
+                  {t("showing")}{" "}
+                  <span className="text-success-700 dark:text-success-400">
+                    {filteredRecords.length}
+                  </span>{" "}
+                  {t("of")} {records.length} {t("unit")}
+                </p>
+                {history[0] ? (
+                  <p className="mt-2 text-xs text-gray-600 dark:text-gray-400">
+                    {t("lastUpdate")}: {t(history[0].action === "added" ? "historyAdded" : "historyUpdated")}
+                    {" · "}
+                    {history[0].type} {history[0].code || "-"} ({history[0].area || "-"})
+                    {" · "}
+                    {t("editedBy")}: {history[0].editedBy}
+                    {" · "}
+                    {t("historyDate")}: {formatUpdateDate(history[0].editedAt)}
+                    {" · "}
+                    {t("historyTime")}: {formatUpdateTime(history[0].editedAt)}
+                  </p>
+                ) : latestUpdatedRecord?.lastEditedAt ? (
+                  <p className="mt-2 text-xs text-gray-600 dark:text-gray-400">
+                    {t("lastUpdate")}: {latestUpdatedRecord.lastEditedBy || "-"}
+                    {" · "}
+                    {latestUpdatedRecord.type} {latestUpdatedRecord.code || "-"} ({latestUpdatedRecord.area || "-"})
+                    {" · "}
+                    {t("updatedFields", {
+                      fields:
+                        latestUpdatedRecord.lastEditedFields?.join(", ") ||
+                        t("noChangedFields"),
+                    })}
+                    {" · "}
+                    {t("historyDate")}: {formatUpdateDate(latestUpdatedRecord.lastEditedAt)}
+                    {" · "}
+                    {t("historyTime")}: {formatUpdateTime(latestUpdatedRecord.lastEditedAt)}
+                  </p>
+                ) : null}
+                <div className="mt-1 flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+                  <div role="group" aria-label={t("type")} className="flex flex-wrap items-center gap-1.5">
+                    {[
+                      { sheet: "EngineIrigasi" as const, label: t("engine"), Icon: Cog },
+                      { sheet: "IrigatorIrigasi" as const, label: t("irrigator"), Icon: Droplets },
+                      { sheet: "PipaIrigasi" as const, label: t("pipe"), Icon: Cable },
+                    ].map(({ sheet, label, Icon }) => {
+                      const isSelected = sheetFilter === sheet;
+                      const count = records.filter((record) => record.sheet === sheet).length;
+                      return (
+                        <button
+                          key={sheet}
+                          type="button"
+                          aria-label={label}
+                          aria-pressed={isSelected}
+                          title={label}
+                          onClick={() =>
+                            setSheetFilter((current) =>
+                              current === sheet ? "all" : sheet,
+                            )
+                          }
+                          className={`inline-flex h-9 items-center gap-1.5 whitespace-nowrap rounded-lg border px-2.5 text-xs font-medium transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-success-600 ${
+                            isSelected
+                              ? "border-success-700 bg-success-700 text-white shadow-theme-xs"
+                              : "border-gray-200 bg-white text-gray-600 hover:border-success-300 hover:bg-success-50 hover:text-success-700 dark:border-gray-700 dark:bg-gray-900 dark:text-gray-300 dark:hover:border-success-700 dark:hover:bg-success-500/10 dark:hover:text-success-400"
+                          }`}
+                        >
+                          <Icon size={15} aria-hidden="true" />
+                          <span>{label}</span>
+                          <span className={`rounded-md px-1.5 py-0.5 text-[10px] tabular-nums ${
+                            isSelected
+                              ? "bg-white/15 text-white"
+                              : "bg-gray-100 text-gray-500 dark:bg-gray-800 dark:text-gray-400"
+                          }`}>
+                            {count}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-[minmax(12rem,1fr)_auto] lg:w-auto lg:flex-1 lg:justify-end">
+                    <label className="relative block sm:w-64">
+                      <span className="sr-only">{t("searchPlaceholder")}</span>
+                      <Search size={15} aria-hidden="true" className="pointer-events-none absolute start-3 top-1/2 -translate-y-1/2 text-gray-400" />
+                      <input
+                        type="search"
+                        value={search}
+                        onChange={(event) => setSearch(event.target.value)}
+                        placeholder={t("searchPlaceholder")}
+                        className="h-9 w-full rounded-lg border border-gray-300 bg-white ps-9 pe-3 text-xs text-gray-900 outline-none transition focus:border-success-500 focus:ring-2 focus:ring-success-500/20 dark:border-gray-700 dark:bg-gray-900 dark:text-white"
+                      />
+                    </label>
+                  </div>
+                </div>
+              </div>
+              <div className="flex flex-col items-end gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <label className="block">
+                    <span className="sr-only">{t("downloadFilter")}</span>
+                    <UnitDropdown
+                      value={exportSheetFilter}
+                      options={[
+                        { value: "all", label: t("allData") },
+                        { value: "EngineIrigasi", label: t("engine") },
+                        { value: "IrigatorIrigasi", label: t("irrigator") },
+                        { value: "PipaIrigasi", label: t("pipe") },
+                      ]}
+                      disabled={false}
+                      className="h-9 rounded-lg border border-gray-300 bg-white px-3 text-xs text-gray-900 outline-none transition focus:border-success-500 focus:ring-2 focus:ring-success-500/20 dark:border-gray-700 dark:bg-gray-900 dark:text-white"
+                      placeholder={t("allData")}
+                      ariaLabel={t("downloadFilter")}
+                      onChange={(value) => {
+                        if (
+                          value === "all" ||
+                          value === "EngineIrigasi" ||
+                          value === "IrigatorIrigasi" ||
+                          value === "PipaIrigasi"
+                        ) {
+                          setExportSheetFilter(value);
+                        }
+                      }}
+                    />
+                  </label>
                   <button
                     type="button"
-                    onClick={openCreate}
-                    className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-success-700 px-3 text-xs font-semibold text-white shadow-theme-xs transition hover:bg-success-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-success-600"
+                    onClick={downloadExcel}
+                    disabled={exportRecords.length === 0}
+                    className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-success-200 bg-white px-3 text-xs font-semibold text-success-700 shadow-theme-xs transition hover:bg-success-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-success-600 disabled:cursor-not-allowed disabled:opacity-50 dark:border-success-800 dark:bg-gray-900 dark:text-success-400 dark:hover:bg-success-500/10"
                   >
-                    <Plus size={14} aria-hidden="true" />
-                    {t("addUnit")}
+                    <Download size={14} aria-hidden="true" />
+                    {t("downloadExcel")}
                   </button>
-                )}
-              </div>
-            </div>
-            {exportError && (
-              <p
-                role="alert"
-                className="mt-2 text-sm text-error-700 dark:text-error-400"
-              >
-                {exportError}
-              </p>
-            )}
-            {history[0] ? (
-              <p className="mt-2 text-xs text-gray-600 dark:text-gray-400">
-                {t("lastUpdate")}: {t(history[0].action === "added" ? "historyAdded" : "historyUpdated")}
-                {" · "}
-                {history[0].type} {history[0].code || "-"} ({history[0].area || "-"})
-                {" · "}
-                {t("editedBy")}: {history[0].editedBy}
-                {" · "}
-                {t("historyDate")}: {formatUpdateDate(history[0].editedAt)}
-                {" · "}
-                {t("historyTime")}: {formatUpdateTime(history[0].editedAt)}
-              </p>
-            ) : latestUpdatedRecord?.lastEditedAt ? (
-              <p className="mt-2 text-xs text-gray-600 dark:text-gray-400">
-                {t("lastUpdate")}: {latestUpdatedRecord.lastEditedBy || "-"}
-                {" · "}
-                {latestUpdatedRecord.type} {latestUpdatedRecord.code || "-"} ({latestUpdatedRecord.area || "-"})
-                {" · "}
-                {t("updatedFields", {
-                  fields:
-                    latestUpdatedRecord.lastEditedFields?.join(", ") ||
-                    t("noChangedFields"),
-                })}
-                {" · "}
-                {t("historyDate")}: {formatUpdateDate(latestUpdatedRecord.lastEditedAt)}
-                {" · "}
-                {t("historyTime")}: {formatUpdateTime(latestUpdatedRecord.lastEditedAt)}
-              </p>
-            ) : null}
-            <div className="mt-3 flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
-              <div role="group" aria-label={t("type")} className="flex flex-wrap items-center gap-1.5">
-                {[
-                  { sheet: "EngineIrigasi" as const, label: t("engine"), Icon: Cog },
-                  { sheet: "IrigatorIrigasi" as const, label: t("irrigator"), Icon: Droplets },
-                  { sheet: "PipaIrigasi" as const, label: t("pipe"), Icon: Cable },
-                ].map(({ sheet, label, Icon }) => {
-                  const isSelected = sheetFilter === sheet;
-                  const count = records.filter((record) => record.sheet === sheet).length;
-                  return (
+                  {areaScope === "PG1" && (
                     <button
-                      key={sheet}
                       type="button"
-                      aria-label={label}
-                      aria-pressed={isSelected}
-                      title={label}
-                      onClick={() =>
-                        setSheetFilter((current) =>
-                          current === sheet ? "all" : sheet,
-                        )
-                      }
-                      className={`inline-flex h-9 items-center gap-1.5 whitespace-nowrap rounded-lg border px-2.5 text-xs font-medium transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-success-600 ${
-                        isSelected
-                          ? "border-success-700 bg-success-700 text-white shadow-theme-xs"
-                          : "border-gray-200 bg-white text-gray-600 hover:border-success-300 hover:bg-success-50 hover:text-success-700 dark:border-gray-700 dark:bg-gray-900 dark:text-gray-300 dark:hover:border-success-700 dark:hover:bg-success-500/10 dark:hover:text-success-400"
-                      }`}
+                      onClick={openCreate}
+                      className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-success-700 px-3 text-xs font-semibold text-white shadow-theme-xs transition hover:bg-success-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-success-600"
                     >
-                      <Icon size={15} aria-hidden="true" />
-                      <span>{label}</span>
-                      <span className={`rounded-md px-1.5 py-0.5 text-[10px] tabular-nums ${
-                        isSelected
-                          ? "bg-white/15 text-white"
-                          : "bg-gray-100 text-gray-500 dark:bg-gray-800 dark:text-gray-400"
-                      }`}>
-                        {count}
-                      </span>
+                      <Plus size={14} aria-hidden="true" />
+                      {t("addUnit")}
                     </button>
-                  );
-                })}
-              </div>
-              <div className="grid grid-cols-1 gap-2 sm:grid-cols-[minmax(12rem,1fr)_auto] lg:w-auto lg:flex-1 lg:justify-end">
-                <label className="relative block sm:w-64">
-                  <span className="sr-only">{t("searchPlaceholder")}</span>
-                  <Search size={15} aria-hidden="true" className="pointer-events-none absolute start-3 top-1/2 -translate-y-1/2 text-gray-400" />
-                  <input
-                    type="search"
-                    value={search}
-                    onChange={(event) => setSearch(event.target.value)}
-                    placeholder={t("searchPlaceholder")}
-                    className="h-9 w-full rounded-lg border border-gray-300 bg-white ps-9 pe-3 text-xs text-gray-900 outline-none transition focus:border-success-500 focus:ring-2 focus:ring-success-500/20 dark:border-gray-700 dark:bg-gray-900 dark:text-white"
-                  />
-                </label>
+                  )}
+                </div>
                 <label className="block">
                   <span className="sr-only">{t("statusFilter")}</span>
                   <UnitDropdown
@@ -1265,6 +1319,14 @@ export default function MasterUnitTable() {
                 </label>
               </div>
             </div>
+            {exportError && (
+              <p
+                role="alert"
+                className="mt-2 text-sm text-error-700 dark:text-error-400"
+              >
+                {exportError}
+              </p>
+            )}
           </div>
 
           <div className="min-h-0 flex-1 scroll-smooth overflow-y-auto">
@@ -1428,7 +1490,7 @@ export default function MasterUnitTable() {
                 ))}
               </div>
               <div className="hidden lg:block">
-              <table className={`w-full text-start ${
+              <table className={`w-full font-sans text-start ${
                 isSpecificSheetView
                   ? "min-w-0 table-fixed text-[10px]"
                   : "min-w-0 table-fixed text-xs"
@@ -1458,13 +1520,11 @@ export default function MasterUnitTable() {
                       <th
                         key={`${header}-${index}`}
                         scope="col"
-                        className={`sticky top-0 z-10 bg-gray-50 font-semibold dark:bg-gray-800 ${
+                        className={`sticky top-0 z-10 bg-gray-50 text-start font-semibold dark:bg-gray-800 ${
                           isSpecificSheetView || isPipeView
-                            ? "text-center"
-                            : "text-start"
-                        } ${
-                          isSpecificSheetView || isPipeView
-                            ? "whitespace-normal break-words px-1.5 py-2 text-[9px] leading-tight"
+                            ? `whitespace-normal break-words px-1.5 py-2 ${
+                                isPipeView ? "text-[8px]" : "text-[9px]"
+                              } leading-tight`
                             : "px-5 py-3"
                         }`}
                       >
@@ -1473,7 +1533,11 @@ export default function MasterUnitTable() {
                     ))}
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-gray-100 dark:divide-gray-800">
+                <tbody
+                  className={`divide-y divide-gray-100 font-sans dark:divide-gray-800 ${
+                    isSpecificSheetView || isPipeView ? "text-xs" : "text-sm"
+                  }`}
+                >
                   {filteredRecords.map((record) => (
                     <tr
                       key={`${record.sheet}-${record.row}`}
@@ -1481,72 +1545,128 @@ export default function MasterUnitTable() {
                     >
                       {isEngineView ? (
                       <>
-                        <td className="break-words px-1.5 py-2 text-center text-gray-700 dark:text-gray-300">{record.fields["Tipe Engine"] || "-"}</td>
-                        <td className="break-words px-1.5 py-2 text-center font-semibold text-gray-900 dark:text-white">{record.code || "-"}</td>
-                        <td className="break-words px-1.5 py-2 text-center text-gray-600 dark:text-gray-300">{record.fields["Tahun Perolehan"] || "-"}</td>
-                        <td className="break-words px-1.5 py-2 text-center text-gray-600 dark:text-gray-300">{record.fields["Sumber Air"] || "-"}</td>
-                        <td className="break-words px-1.5 py-2 text-center text-gray-600 dark:text-gray-300">{record.area || "-"}</td>
-                        <td className="break-words px-1.5 py-2 text-center">
-                          <span className={`inline-flex max-w-full rounded-full px-1.5 py-0.5 text-[9px] font-medium ${getStatusClassName(record.status)}`}>
+                        <td className="break-words px-1.5 py-2 text-start text-gray-700 dark:text-gray-300">{record.fields["Tipe Engine"] || "-"}</td>
+                        <td className="break-words px-1.5 py-2 text-start font-semibold text-gray-900 dark:text-white">{record.code || "-"}</td>
+                        <td className="break-words px-1.5 py-2 text-start text-gray-600 dark:text-gray-300">
+                          <NumericValueUnderHeader
+                            header="Tahun Perolehan"
+                            value={record.fields["Tahun Perolehan"] || "-"}
+                          />
+                        </td>
+                        <td className="break-words px-1.5 py-2 text-start text-gray-600 dark:text-gray-300">{record.fields["Sumber Air"] || "-"}</td>
+                        <td className="break-words px-1.5 py-2 text-start text-gray-600 dark:text-gray-300">{record.area || "-"}</td>
+                        <td className="break-words px-1.5 py-2 text-start">
+                          <span className={`inline-flex max-w-full rounded-full px-1.5 py-0.5 text-[10px] font-medium ${getStatusClassName(record.status)}`}>
                             {record.status || "-"}
                           </span>
                         </td>
-                        <td className="break-words px-1.5 py-2 text-center text-gray-600 dark:text-gray-300">{record.fields.Kalibrasi || "-"}</td>
-                        <td className="break-words px-1.5 py-2 text-end text-gray-600 dark:text-gray-300">{formatTankCapacity(record.fields["Kapasitas Tanki"]) || "-"}</td>
-                        <td className="break-words px-1.5 py-2 text-center text-gray-600 dark:text-gray-300">{record.fields.Grade || "-"}</td>
+                        <td className="break-words px-1.5 py-2 text-start text-gray-600 dark:text-gray-300">{record.fields.Kalibrasi || "-"}</td>
+                        <td className="break-words px-1.5 py-2 text-start text-gray-600 dark:text-gray-300">
+                          <NumericValueUnderHeader
+                            header="Kapasitas Tanki"
+                            value={formatTankCapacity(record.fields["Kapasitas Tanki"]) || "-"}
+                          />
+                        </td>
+                        <td className="break-words px-1.5 py-2 text-start text-gray-600 dark:text-gray-300">{record.fields.Grade || "-"}</td>
                       </>
                       ) : isIrrigatorView ? (
                       <>
-                        <td className="break-words px-1.5 py-2 text-center text-gray-700 dark:text-gray-300">{record.fields["Tipe Irigator"] || "-"}</td>
-                        <td className="break-words px-1.5 py-2 text-center font-semibold text-gray-900 dark:text-white">{record.code || "-"}</td>
-                        <td className="break-words px-1.5 py-2 text-center text-gray-600 dark:text-gray-300">{record.fields["Tahun Perolehan"] || "-"}</td>
-                        <td className="break-words px-1.5 py-2 text-center text-gray-600 dark:text-gray-300">{record.area || "-"}</td>
-                        <td className="break-words px-1.5 py-2 text-center">
-                          <span className={`inline-flex max-w-full rounded-full px-1.5 py-0.5 text-[9px] font-medium ${getStatusClassName(record.status)}`}>
+                        <td className="break-words px-1.5 py-2 text-start text-gray-700 dark:text-gray-300">{record.fields["Tipe Irigator"] || "-"}</td>
+                        <td className="break-words px-1.5 py-2 text-start font-semibold text-gray-900 dark:text-white">{record.code || "-"}</td>
+                        <td className="break-words px-1.5 py-2 text-start text-gray-600 dark:text-gray-300">
+                          <NumericValueUnderHeader
+                            header="Tahun Perolehan"
+                            value={record.fields["Tahun Perolehan"] || "-"}
+                          />
+                        </td>
+                        <td className="break-words px-1.5 py-2 text-start text-gray-600 dark:text-gray-300">{record.area || "-"}</td>
+                        <td className="break-words px-1.5 py-2 text-start">
+                          <span className={`inline-flex max-w-full rounded-full px-1.5 py-0.5 text-[10px] font-medium ${getStatusClassName(record.status)}`}>
                             {record.status || "-"}
                           </span>
                         </td>
-                        <td className="break-words px-1.5 py-2 text-end text-gray-600 dark:text-gray-300">{formatNumberWithThousandsSeparator(record.fields["Panjang PE"]) || "-"}</td>
-                        <td className="break-words px-1.5 py-2 text-center text-gray-600 dark:text-gray-300">{record.fields.Grade || "-"}</td>
+                        <td className="break-words px-1.5 py-2 text-start text-gray-600 dark:text-gray-300">
+                          <NumericValueUnderHeader
+                            header="Panjang PE"
+                            value={formatNumberWithThousandsSeparator(record.fields["Panjang PE"]) || "-"}
+                          />
+                        </td>
+                        <td className="break-words px-1.5 py-2 text-start text-gray-600 dark:text-gray-300">{record.fields.Grade || "-"}</td>
                       </>
                       ) : isPipeView ? (
                       <>
-                        <td className="break-words px-2 py-3 text-center text-gray-600 dark:text-gray-300">{record.fields.Area || "-"}</td>
-                        <td className="break-words px-2 py-3 text-center font-semibold text-gray-900 dark:text-white">{record.fields["Jenis Pipa"] || "-"}</td>
-                        <td className="break-words px-2 py-3 text-center text-gray-600 dark:text-gray-300">{record.fields.UoM || "-"}</td>
-                        <td className="break-words px-2 py-3 text-end text-gray-600 dark:text-gray-300">{formatNumberWithThousandsSeparator(record.fields.Good) || "-"}</td>
-                        <td className="break-words px-2 py-3 text-end text-gray-600 dark:text-gray-300">{formatNumberWithThousandsSeparator(record.fields.Average) || "-"}</td>
-                        <td className="break-words px-2 py-3 text-end text-gray-600 dark:text-gray-300">{formatNumberWithThousandsSeparator(record.fields.Poor) || "-"}</td>
-                        <td className="break-words px-2 py-3 text-end text-gray-600 dark:text-gray-300">{formatNumberWithThousandsSeparator(record.fields.Reject) || "-"}</td>
-                        <td className="break-words px-2 py-3 text-end text-gray-600 dark:text-gray-300">{formatNumberWithThousandsSeparator(record.fields["Grand Total"]) || "-"}</td>
-                        <td className="break-words px-2 py-3 text-end text-gray-600 dark:text-gray-300">{formatNumberWithThousandsSeparator(record.fields["Good-Average"]) || "-"}</td>
+                        <td className="break-words px-2 py-3 text-start text-gray-600 dark:text-gray-300">{record.fields.Area || "-"}</td>
+                        <td className="break-words px-2 py-3 text-start font-semibold text-gray-900 dark:text-white">{record.fields["Jenis Pipa"] || "-"}</td>
+                        <td className="break-words px-2 py-3 text-start text-gray-600 dark:text-gray-300">{record.fields.UoM || "-"}</td>
+                        <td className="break-words px-2 py-3 text-start text-gray-600 dark:text-gray-300">
+                          <NumericValueUnderHeader
+                            compactHeader
+                            header="Good"
+                            value={formatNumberWithThousandsSeparator(record.fields.Good) || "-"}
+                          />
+                        </td>
+                        <td className="break-words px-2 py-3 text-start text-gray-600 dark:text-gray-300">
+                          <NumericValueUnderHeader
+                            compactHeader
+                            header="Average"
+                            value={formatNumberWithThousandsSeparator(record.fields.Average) || "-"}
+                          />
+                        </td>
+                        <td className="break-words px-2 py-3 text-start text-gray-600 dark:text-gray-300">
+                          <NumericValueUnderHeader
+                            compactHeader
+                            header="Poor"
+                            value={formatNumberWithThousandsSeparator(record.fields.Poor) || "-"}
+                          />
+                        </td>
+                        <td className="break-words px-2 py-3 text-start text-gray-600 dark:text-gray-300">
+                          <NumericValueUnderHeader
+                            compactHeader
+                            header="Reject"
+                            value={formatNumberWithThousandsSeparator(record.fields.Reject) || "-"}
+                          />
+                        </td>
+                        <td className="break-words px-2 py-3 text-start text-gray-600 dark:text-gray-300">
+                          <NumericValueUnderHeader
+                            compactHeader
+                            header="Grand Total"
+                            value={formatNumberWithThousandsSeparator(record.fields["Grand Total"]) || "-"}
+                          />
+                        </td>
+                        <td className="break-words px-2 py-3 text-start text-gray-600 dark:text-gray-300">
+                          <NumericValueUnderHeader
+                            compactHeader
+                            header="Good-Average"
+                            value={formatNumberWithThousandsSeparator(record.fields["Good-Average"]) || "-"}
+                          />
+                        </td>
                       </>
                       ) : (
                       <>
                         <td className="break-words px-5 py-4 font-semibold text-gray-900 dark:text-white">{record.code || "-"}</td>
                         <td className="px-5 py-4 text-gray-600 dark:text-gray-300">
-                          <span className="inline-flex rounded-full bg-blue-light-50 px-2.5 py-1 text-[11px] font-medium text-blue-700 dark:bg-blue-light-500/10 dark:text-blue-light-400">
+                          <span className="inline-flex rounded-full bg-blue-light-50 px-2.5 py-1 text-xs font-medium text-blue-700 dark:bg-blue-light-500/10 dark:text-blue-light-400">
                             {record.type}
                           </span>
                         </td>
                         <td className="break-words px-5 py-4 text-gray-600 dark:text-gray-300">{record.group || "-"}</td>
                         <td className="break-words px-5 py-4 text-gray-600 dark:text-gray-300">{record.area || "-"}</td>
                         <td className="px-5 py-4">
-                          <span className={`inline-flex rounded-full px-2.5 py-1 text-[11px] font-medium ${getStatusClassName(record.status)}`}>
+                          <span className={`inline-flex rounded-full px-2.5 py-1 text-xs font-medium ${getStatusClassName(record.status)}`}>
                             {record.status || "-"}
                           </span>
                         </td>
                         <td className="break-words px-5 py-4 text-gray-600 dark:text-gray-300">{record.note || "-"}</td>
                       </>
                       )}
-                      <td className={isSpecificSheetView || isPipeView ? "px-1.5 py-2 text-center" : "px-5 py-4 text-start"}>
+                      <td className={isSpecificSheetView || isPipeView ? "px-1.5 py-2 text-start" : "px-5 py-4 text-start"}>
                         <button
                           type="button"
                           onClick={() => openDetails(record)}
                           aria-label={t("edit")}
                           title={t("edit")}
                         className={`rounded-lg border border-success-200 bg-white font-semibold text-success-700 shadow-theme-xs transition-colors hover:border-success-400 hover:bg-success-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-success-600 dark:border-gray-700 dark:bg-gray-900 dark:text-success-400 dark:hover:border-success-700 dark:hover:bg-gray-800 ${
-                          isSpecificSheetView || isPipeView ? "px-1.5 py-1 text-[9px]" : "px-3 py-1.5"
+                          isSpecificSheetView || isPipeView ? "px-1.5 py-1 text-[10px]" : "px-3 py-1.5"
                         }`}
                         >
                           {t("edit")}
@@ -1592,7 +1712,7 @@ export default function MasterUnitTable() {
             ) : (
               <div className="max-h-56 overflow-auto">
                 <table className="w-full min-w-[640px] text-start text-xs">
-                  <thead className="sticky top-0 bg-gray-50 text-[10px] uppercase text-gray-500 dark:bg-gray-800 dark:text-gray-400">
+                  <thead className="sticky top-0 bg-gray-50 text-[8px] uppercase text-gray-500 dark:bg-gray-800 dark:text-gray-400">
                     <tr>
                       <th scope="col" className="px-4 py-2 font-semibold">{t("historyDate")}</th>
                       <th scope="col" className="px-4 py-2 font-semibold">{t("historyTime")}</th>
@@ -1602,7 +1722,7 @@ export default function MasterUnitTable() {
                       <th scope="col" className="px-4 py-2 font-semibold">{t("historyActivity")}</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-gray-100 dark:divide-gray-800">
+                  <tbody className="divide-y divide-gray-100 font-sans text-[10px] dark:divide-gray-800">
                     {history.map((entry) => (
                       <tr key={entry.id}>
                         <td className="whitespace-nowrap px-4 py-2 text-gray-600 dark:text-gray-300">
@@ -1726,6 +1846,11 @@ export default function MasterUnitTable() {
                 const isIrrigatorCode =
                   activeSheet === "IrigatorIrigasi" &&
                   field.trim() === "Kode Irigator";
+                const isEquipmentType =
+                  (activeSheet === "EngineIrigasi" &&
+                    field.trim() === "Tipe Engine") ||
+                  (activeSheet === "IrigatorIrigasi" &&
+                    field.trim() === "Tipe Irigator");
                 const isIrrigatorNormality =
                   activeSheet === "IrigatorIrigasi" &&
                   ["Presure gauge", "Speed controller"].includes(field.trim());
@@ -1882,7 +2007,12 @@ export default function MasterUnitTable() {
                               ? formatNumberWithThousandsSeparator(value)
                             : value ?? ""
                         }
-                        readOnly={!isEditing}
+                        readOnly={
+                          !isEditing ||
+                          (formMode === "edit" &&
+                            areaScope !== "PG1" &&
+                            isEquipmentType)
+                        }
                         onChange={(event) => {
                           const nextValue = isTankCapacity
                             ? event.target.value.replace(/\D/g, "")
@@ -1952,8 +2082,11 @@ export default function MasterUnitTable() {
                   disabled={isSaving || isDeleting}
                   onClick={() => {
                     if (formMode === "edit") {
+                      if (!confirmDiscardEditChanges()) return;
                       if (activeRecord) {
-                        setDraftFields({ ...activeRecord.fields });
+                        const fields = { ...activeRecord.fields };
+                        setDraftFields(fields);
+                        setInitialDraftFields(fields);
                       }
                       setFormMode("view");
                       setFormError("");

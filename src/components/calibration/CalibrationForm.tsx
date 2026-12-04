@@ -67,7 +67,8 @@ type CalibrationRow = CalibrationInput & {
 type CalibrationFormProps = {
   embedded?: boolean;
   initialEngineCode?: string;
-  onSaved?: () => void;
+  initialCalibrationYear?: number;
+  onSaved?: (calibrationDate: string) => void;
 };
 
 const EMPTY_MEASUREMENT: MeasurementForm = {
@@ -79,8 +80,9 @@ const EMPTY_MEASUREMENT: MeasurementForm = {
 
 const calibrationAreas = ["Lakop", "Kijung", "Divisi 2"];
 
-function localDateValue() {
+function localDateValue(year?: number) {
   const date = new Date();
+  if (year !== undefined) date.setFullYear(year);
   date.setMinutes(date.getMinutes() - date.getTimezoneOffset());
   return date.toISOString().slice(0, 10);
 }
@@ -153,23 +155,14 @@ function toMeasurement(row: MeasurementForm): CalibrationMeasurement {
 
 function FormField({
   label,
-  optional,
   children,
 }: {
   label: string;
-  optional?: string;
   children: React.ReactNode;
 }) {
   return (
     <label className="block min-w-0 space-y-1.5 text-sm font-medium text-gray-700 dark:text-gray-300">
-      <span className="flex items-center justify-between gap-2">
-        {label}
-        {optional && (
-          <span className="text-theme-xs font-normal text-gray-400">
-            {optional}
-          </span>
-        )}
-      </span>
+      <span>{label}</span>
       {children}
     </label>
   );
@@ -182,23 +175,22 @@ function NumericField({
   label,
   value,
   onChange,
-  optional,
   step = "any",
   min = 0,
 }: {
   label: string;
   value: string;
   onChange: (value: string) => void;
-  optional: string;
   step?: string;
   min?: number;
 }) {
   return (
-    <FormField label={label} optional={optional}>
+    <FormField label={label}>
       <input
         type="number"
         min={min}
         step={step}
+        required
         value={value}
         onChange={(event) => onChange(event.target.value)}
         className={inputClassName}
@@ -207,7 +199,7 @@ function NumericField({
   );
 }
 
-function CalibrationDropdown({
+export function CalibrationDropdown({
   value,
   options,
   placeholder,
@@ -352,6 +344,7 @@ function formatValue(value: number) {
 export default function CalibrationForm({
   embedded = false,
   initialEngineCode,
+  initialCalibrationYear,
   onSaved,
 }: CalibrationFormProps) {
   const t = useTranslations("calibration");
@@ -366,12 +359,17 @@ export default function CalibrationForm({
   const [formError, setFormError] = useState("");
 
   useEffect(() => {
+    const calibrationDate = localDateValue(initialCalibrationYear);
     setForm((current) =>
       current.calibrationDate
-        ? { ...current, engineCode: initialEngineCode ?? current.engineCode }
-        : emptyForm(localDateValue(), initialEngineCode ?? ""),
+        ? {
+            ...current,
+            ...(initialCalibrationYear !== undefined ? { calibrationDate } : {}),
+            engineCode: initialEngineCode ?? current.engineCode,
+          }
+        : emptyForm(calibrationDate, initialEngineCode ?? ""),
     );
-  }, [initialEngineCode]);
+  }, [initialCalibrationYear, initialEngineCode]);
 
   useEffect(() => {
     let cancelled = false;
@@ -458,11 +456,13 @@ export default function CalibrationForm({
       if (event.key === "ggf-equipment-updated") handleEquipmentUpdate();
     };
     window.addEventListener("ggf-equipment-updated", handleEquipmentUpdate);
+    window.addEventListener("ggf-master-data-updated", handleEquipmentUpdate);
     window.addEventListener("storage", handleOtherTabEquipmentUpdate);
 
     return () => {
       cancelled = true;
       window.removeEventListener("ggf-equipment-updated", handleEquipmentUpdate);
+      window.removeEventListener("ggf-master-data-updated", handleEquipmentUpdate);
       window.removeEventListener("storage", handleOtherTabEquipmentUpdate);
     };
   }, [embedded, t]);
@@ -473,6 +473,11 @@ export default function CalibrationForm({
         .filter((record) => record.sheet === "EngineIrigasi")
         .sort((a, b) => a.code.localeCompare(b.code)),
     [equipment],
+  );
+  const areas = useMemo(
+    () =>
+      [...new Set([...calibrationAreas, ...engines.map((engine) => engine.area).filter(Boolean)])],
+    [engines],
   );
   const waterSources = useMemo(
     () =>
@@ -637,20 +642,39 @@ export default function CalibrationForm({
     setFormError("");
     setFormMessage("");
 
-    const hasIncompleteMeasurement = form.measurements.some(
-      (row) =>
-        Object.values(row).some((value) => value.trim()) &&
-        !isCompleteMeasurement(row),
-    );
-    if (!form.measurements.some(isCompleteMeasurement) || hasIncompleteMeasurement) {
+    if (!selectedEngine) {
+      setFormError(t("selectEngine"));
+      return;
+    }
+    if (
+      !form.irrigatorCode ||
+      !irrigators.some((irrigator) => irrigator.code === form.irrigatorCode)
+    ) {
+      setFormError(t("selectIrrigator"));
+      return;
+    }
+    if (
+      !form.calibrationDate.trim() ||
+      !form.area.trim() ||
+      !form.waterSource.trim() ||
+      !form.sourceLocation.trim() ||
+      !form.pipeCount.trim() ||
+      !form.engineIrrigatorDistance.trim() ||
+      !form.irrigatorGunDistance.trim() ||
+      !form.engineRpm.trim() ||
+      !form.hosePressureBar.trim() ||
+      !form.nozzleSizeInch.trim() ||
+      !form.flowMeter.trim() ||
+      !form.fuelPerHour.trim()
+    ) {
+      setFormError(t("requiredFields"));
+      return;
+    }
+    if (!form.measurements.every(isCompleteMeasurement)) {
       setFormError(t("measurementsRequired"));
       return;
     }
 
-    if (!selectedEngine || !form.irrigatorCode) {
-      setFormError(t("loadError"));
-      return;
-    }
     if (selectedEngineIsCalibrated) {
       setFormError(t("alreadyCalibrated", { code: selectedEngine.code }));
       return;
@@ -675,6 +699,7 @@ export default function CalibrationForm({
     };
 
     let savedSuccessfully = false;
+    let savedCalibrationDate = "";
     setIsSaving(true);
     try {
       const response = await fetch("/api/irrigation-calibration", {
@@ -693,8 +718,15 @@ export default function CalibrationForm({
             : t("saveError");
         throw new Error(message);
       }
-      setHistory((current) => [result as CalibrationRow, ...current]);
-      setForm(emptyForm(localDateValue(), initialEngineCode ?? ""));
+      const savedRecord = result as CalibrationRow;
+      setHistory((current) => [savedRecord, ...current]);
+      savedCalibrationDate = savedRecord.calibrationDate;
+      setForm(
+        emptyForm(
+          localDateValue(initialCalibrationYear),
+          initialEngineCode ?? "",
+        ),
+      );
       setFormMessage(t("saveSuccess"));
       window.dispatchEvent(new Event("ggf-equipment-updated"));
       savedSuccessfully = true;
@@ -703,12 +735,19 @@ export default function CalibrationForm({
       setFormError(error instanceof Error ? error.message : t("saveError"));
     } finally {
       setIsSaving(false);
-      if (savedSuccessfully) onSaved?.();
+      if (savedSuccessfully) {
+        onSaved?.(savedCalibrationDate);
+      }
     }
   };
 
   const clearForm = () => {
-    setForm(emptyForm(localDateValue(), initialEngineCode ?? ""));
+    setForm(
+      emptyForm(
+        localDateValue(initialCalibrationYear),
+        initialEngineCode ?? "",
+      ),
+    );
     setFormError("");
     setFormMessage("");
   };
@@ -807,13 +846,14 @@ export default function CalibrationForm({
             <FormField label={t("area")}>
               <CalibrationDropdown
                 value={form.area}
-                options={calibrationAreas.map((area) => ({
+                options={areas.map((area) => ({
                   value: area,
                   label: area,
                 }))}
                 placeholder={t("area")}
                 label={t("area")}
                 className={inputClassName}
+                required
                 onChange={handleAreaChange}
               />
             </FormField>
@@ -852,11 +892,13 @@ export default function CalibrationForm({
                 placeholder={t("waterSource")}
                 label={t("waterSource")}
                 className={inputClassName}
+                required
                 onChange={handleWaterSourceChange}
               />
             </FormField>
-            <FormField label={t("sourceLocation")} optional={t("optional")}>
+            <FormField label={t("sourceLocation")}>
               <input
+                required
                 value={form.sourceLocation}
                 onChange={(event) => updateForm("sourceLocation", event.target.value)}
                 placeholder={t("sourceLocationPlaceholder")}
@@ -878,7 +920,6 @@ export default function CalibrationForm({
               label={t("pipeCount")}
               value={form.pipeCount}
               onChange={(value) => updateForm("pipeCount", value)}
-              optional={t("optional")}
               step="1"
               min={1}
             />
@@ -886,19 +927,16 @@ export default function CalibrationForm({
               label={t("engineIrrigatorDistance")}
               value={form.engineIrrigatorDistance}
               onChange={(value) => updateForm("engineIrrigatorDistance", value)}
-              optional={t("optional")}
             />
             <NumericField
               label={t("irrigatorGunDistance")}
               value={form.irrigatorGunDistance}
               onChange={(value) => updateForm("irrigatorGunDistance", value)}
-              optional={t("optional")}
             />
             <NumericField
               label={t("engineRpm")}
               value={form.engineRpm}
               onChange={(value) => updateForm("engineRpm", value)}
-              optional={t("optional")}
               step="1"
               min={1}
             />
@@ -906,13 +944,11 @@ export default function CalibrationForm({
               label={t("hosePressure")}
               value={form.hosePressureBar}
               onChange={(value) => updateForm("hosePressureBar", value)}
-              optional={t("optional")}
             />
             <NumericField
               label={t("nozzleSize")}
               value={form.nozzleSizeInch}
               onChange={(value) => updateForm("nozzleSizeInch", value)}
-              optional={t("optional")}
               min={0.01}
             />
             <FormField label={t("flowMeter")}>
@@ -933,7 +969,6 @@ export default function CalibrationForm({
               label={t("fuelPerHour")}
               value={form.fuelPerHour}
               onChange={(value) => updateForm("fuelPerHour", value)}
-              optional={t("optional")}
             />
           </div>
         </section>
@@ -974,6 +1009,7 @@ export default function CalibrationForm({
                         type="number"
                         min={key === "start" || key === "end" ? 0 : 0.01}
                         step="any"
+                        required
                         value={measurement[key]}
                         onChange={(event) =>
                           updateMeasurement(index, key, event.target.value)
@@ -1062,16 +1098,16 @@ export default function CalibrationForm({
             <div className="overflow-x-auto">
               <table className="w-full min-w-full border-collapse text-start text-sm">
                 <thead>
-                  <tr className="border-b border-gray-200 text-xs uppercase text-gray-500 dark:border-gray-700 dark:text-gray-400">
+                  <tr className="border-b border-gray-200 text-[10px] uppercase text-gray-500 dark:border-gray-700 dark:text-gray-400">
                     <th className="px-3 py-2 text-start font-semibold">{t("historyDate")}</th>
                     <th className="px-3 py-2 text-start font-semibold">{t("historyEngine")}</th>
                     <th className="px-3 py-2 text-start font-semibold">{t("historyArea")}</th>
                     <th className="px-3 py-2 text-start font-semibold">{t("historyIrrigator")}</th>
-                    <th className="px-3 py-2 text-end font-semibold">{t("historyFlow")}</th>
+                    <th className="px-3 py-2 text-start font-semibold">{t("historyFlow")}</th>
                   </tr>
                 </thead>
-                <tbody>
-                  {history.slice(0, 20).map((record) => (
+                <tbody className="font-sans text-[10px]">
+                  {history.map((record) => (
                     <tr
                       key={record.id}
                       className="border-b border-gray-100 text-gray-700 dark:border-gray-800 dark:text-gray-300"

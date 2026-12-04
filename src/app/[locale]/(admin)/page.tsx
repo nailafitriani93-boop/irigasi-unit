@@ -59,6 +59,14 @@ type EquipmentRecord = {
   note: string;
   fields: Record<string, string | undefined>;
 };
+type CalibrationEngineStatusRecord = {
+  sourceRow: number;
+  code: string;
+  group: string;
+  area: string;
+  fields: Record<string, string | undefined>;
+  isCalibrated: boolean;
+};
 
 let summary: DashboardSummary = {
   title: "",
@@ -101,6 +109,29 @@ function isDashboardSummary(value: unknown): value is DashboardSummary {
 }
 
 const EQUIPMENT_STORAGE_KEY = "irrigation-equipment-records";
+const CALIBRATION_STATUS_YEAR_KEY = "irrigation-calibration-status-year";
+const CALIBRATION_STATUS_YEAR_EVENT = "ggf-calibration-status-year-changed";
+
+function isCalibrationEngineStatusRecord(
+  value: unknown,
+): value is CalibrationEngineStatusRecord {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+
+  return (
+    typeof record.sourceRow === "number" &&
+    typeof record.code === "string" &&
+    typeof record.group === "string" &&
+    typeof record.area === "string" &&
+    typeof record.isCalibrated === "boolean" &&
+    !!record.fields &&
+    typeof record.fields === "object" &&
+    !Array.isArray(record.fields) &&
+    Object.values(record.fields).every(
+      (field) => field === undefined || typeof field === "string",
+    )
+  );
+}
 
 function createEquipmentTemplate(
   sheet: string,
@@ -398,6 +429,12 @@ function capabilityRows(
   });
 }
 
+function pipeCount(value: CellValue | undefined) {
+  const normalizedValue = String(value ?? "").replace(/,/g, "").trim();
+  const parsedValue = Number(normalizedValue);
+  return Number.isFinite(parsedValue) ? parsedValue : 0;
+}
+
 function pipeRows(
   firstRow: number,
   lastRow: number,
@@ -407,16 +444,21 @@ function pipeRows(
   const savedPipeRows: CellValue[][] = equipmentRecords
     .filter((record) => record.sheet === "PipaIrigasi")
     .map((record) => {
-      const grades = ["Good", "Average", "Poor", "Reject"].map(
-        (field) => record.fields[field] ?? "",
+      const grades = [
+        ["Good", "Good (D)"],
+        ["Average", "Average (E)"],
+        ["Poor", "Poor (F)"],
+        ["Reject", "Reject (G)"],
+      ].map(
+        ([field, fallback]) => record.fields[field] ?? record.fields[fallback] ?? "",
       );
       const total = grades.reduce(
-        (sum, value) => sum + (Number(value) || 0),
+        (sum, value) => sum + pipeCount(value),
         0,
       );
 
       return [
-        record.area,
+        record.area.trim(),
         record.fields["Jenis Pipa"] ?? record.code,
         record.fields.UoM ?? record.group,
         ...grades,
@@ -474,12 +516,12 @@ function pipeRows(
           typeRows[0]?.[2] ?? "",
           ...[3, 4, 5, 6].map((column) =>
             typeRows.reduce(
-              (sum, row) => sum + (Number(row[column]) || 0),
+              (sum, row) => sum + pipeCount(row[column]),
               0,
             ),
           ),
           typeRows.reduce(
-            (sum, row) => sum + (Number(row[7]) || 0),
+            (sum, row) => sum + pipeCount(row[7]),
             0,
           ),
         ];
@@ -3082,12 +3124,17 @@ export default function DashboardPage() {
   const [areaScopeError, setAreaScopeError] = useState("");
   const [summaryReady, setSummaryReady] = useState(false);
   const [summaryError, setSummaryError] = useState("");
-  const [calibrationReset, setCalibrationReset] = useState(false);
+  const [calibrationStatusYear, setCalibrationStatusYear] =
+    useState<number | null>(null);
+  const [dashboardCalibrationStatus, setDashboardCalibrationStatus] =
+    useState<{ year: number; records: CalibrationEngineStatusRecord[] } | null>(
+      null,
+    );
   const [datasetYears, setDatasetYears] = useState<number[]>([]);
-  const [activeDatasetYear, setActiveDatasetYear] = useState<number | null>(null);
+    const [currentDataYear, setCurrentDataYear] = useState<number | null>(null);
   const [selectedDatasetYear, setSelectedDatasetYear] = useState<number | null>(null);
   const [masterDataRefreshKey, setMasterDataRefreshKey] = useState(0);
-  const activeDatasetYearRef = useRef<number | null>(null);
+    const masterActiveYearRef = useRef<number | null>(null);
   const calibrationDefaultYearRef = useRef<number | null>(null);
   const datasetFingerprintRef = useRef("");
   const datasetMetadataInitialized = useRef(false);
@@ -3098,10 +3145,11 @@ export default function DashboardPage() {
   const [calibrationSelection, setCalibrationSelection] =
     useState<CalibrationSelection | null>(null);
   const isHistoricalDataset =
-    calibrationReset ||
-    (activeDatasetYear !== null &&
-      selectedDatasetYear !== null &&
-      activeDatasetYear !== selectedDatasetYear);
+    currentDataYear !== null &&
+    selectedDatasetYear !== null &&
+    currentDataYear !== selectedDatasetYear;
+  const dashboardCalibrationYear =
+    selectedDatasetYear ?? calibrationStatusYear;
 
   const formatDashboardUpdate = (value: string | null | undefined) => {
     if (!value) return "Belum ada pembaruan";
@@ -3199,6 +3247,20 @@ export default function DashboardPage() {
           ...calibrationYears,
         ]),
       ).sort((left, right) => right - left);
+      const currentYear = nextYears[0] ?? calibrationDefaultYear;
+      const storedCalibrationYearValue = window.localStorage.getItem(
+        CALIBRATION_STATUS_YEAR_KEY,
+      );
+      const storedCalibrationYear =
+        storedCalibrationYearValue === null
+          ? null
+          : Number(storedCalibrationYearValue);
+      const nextCalibrationStatusYear =
+        storedCalibrationYear !== null &&
+        Number.isInteger(storedCalibrationYear) &&
+        calibrationYears.includes(storedCalibrationYear)
+          ? storedCalibrationYear
+          : currentYear;
       const nextFingerprint = result.versions
         .map((version) => `${version.dataset_year}:${version.revision}:${version.is_active}`)
         .join("|");
@@ -3206,24 +3268,25 @@ export default function DashboardPage() {
         datasetMetadataInitialized.current &&
         datasetFingerprintRef.current !== nextFingerprint;
       const calibrationYearChanged =
-        calibrationDefaultYearRef.current !== calibrationDefaultYear;
+        calibrationDefaultYearRef.current !== currentYear;
       if (
         dataChanged
       ) {
         setMasterDataRefreshKey((current) => current + 1);
       }
       setDatasetYears(nextYears);
-      setActiveDatasetYear(nextActiveYear);
+      setCurrentDataYear(currentYear);
+      setCalibrationStatusYear(nextCalibrationStatusYear);
       if (
         !datasetMetadataInitialized.current ||
-        activeDatasetYearRef.current !== nextActiveYear ||
+        masterActiveYearRef.current !== nextActiveYear ||
         dataChanged ||
         calibrationYearChanged
       ) {
-        setSelectedDatasetYear(calibrationDefaultYear);
+        setSelectedDatasetYear(currentYear);
       }
-      activeDatasetYearRef.current = nextActiveYear;
-      calibrationDefaultYearRef.current = calibrationDefaultYear;
+      masterActiveYearRef.current = nextActiveYear;
+      calibrationDefaultYearRef.current = currentYear;
       datasetFingerprintRef.current = nextFingerprint;
       datasetMetadataInitialized.current = true;
     } catch (error) {
@@ -3251,6 +3314,38 @@ export default function DashboardPage() {
       window.clearInterval(refreshInterval);
     };
   }, [refreshMasterDataMetadata]);
+
+  useEffect(() => {
+    const refreshCalibrationStatusYear = () => {
+      const storedYearValue = window.localStorage.getItem(
+        CALIBRATION_STATUS_YEAR_KEY,
+      );
+      if (storedYearValue === null) {
+        setCalibrationStatusYear(calibrationDefaultYearRef.current);
+        return;
+      }
+
+      const storedYear = Number(storedYearValue);
+      setCalibrationStatusYear(
+        Number.isInteger(storedYear) && storedYear >= 2000 && storedYear <= 2100
+          ? storedYear
+          : calibrationDefaultYearRef.current,
+      );
+    };
+
+    window.addEventListener(
+      CALIBRATION_STATUS_YEAR_EVENT,
+      refreshCalibrationStatusYear,
+    );
+    window.addEventListener("storage", refreshCalibrationStatusYear);
+    return () => {
+      window.removeEventListener(
+        CALIBRATION_STATUS_YEAR_EVENT,
+        refreshCalibrationStatusYear,
+      );
+      window.removeEventListener("storage", refreshCalibrationStatusYear);
+    };
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -3365,7 +3460,6 @@ export default function DashboardPage() {
     summary = { title: "", cells: {}, hasMasterData: false };
     setSummaryReady(false);
     setSummaryError("");
-    setCalibrationReset(false);
 
     const summaryUrl =
       selectedDatasetYear === null
@@ -3395,7 +3489,6 @@ export default function DashboardPage() {
       .then((result) => {
         if (cancelled) return;
         summary = result;
-        setCalibrationReset(result.calibrationReset === true);
         setSummaryReady(true);
       })
       .catch((error: unknown) => {
@@ -3439,8 +3532,10 @@ export default function DashboardPage() {
   useEffect(() => {
     if (!areaScope) return;
     let cancelled = false;
+    let latestEquipmentRequest = 0;
 
     const loadEquipmentRecords = async () => {
+      const requestNumber = ++latestEquipmentRequest;
       try {
         const saved = window.localStorage.getItem(EQUIPMENT_STORAGE_KEY);
         if (saved) {
@@ -3451,7 +3546,7 @@ export default function DashboardPage() {
             throw new Error("Gagal memastikan versi data sebelum migrasi aset lokal.");
           }
 
-          if (activeDatasetYearRef.current !== null) {
+          if (masterActiveYearRef.current !== null) {
             window.localStorage.removeItem(EQUIPMENT_STORAGE_KEY);
           } else {
             const parsed: unknown = JSON.parse(saved);
@@ -3499,12 +3594,12 @@ export default function DashboardPage() {
         if (!Array.isArray(result)) {
           throw new Error("Format data aset dari server tidak valid.");
         }
-        if (!cancelled) {
+        if (!cancelled && requestNumber === latestEquipmentRequest) {
           setEquipmentRecords(result);
           setEquipmentStorageError("");
         }
       } catch (error) {
-        if (cancelled) return;
+        if (cancelled || requestNumber !== latestEquipmentRequest) return;
         console.error("Gagal memuat data aset:", error);
         setEquipmentStorageError(
           error instanceof Error
@@ -3515,8 +3610,20 @@ export default function DashboardPage() {
     };
 
     void loadEquipmentRecords();
+    const refreshEquipmentRecords = () => void loadEquipmentRecords();
+    const handleEquipmentStorageUpdate = (event: StorageEvent) => {
+      if (event.key === "ggf-equipment-updated") {
+        refreshEquipmentRecords();
+      }
+    };
+    window.addEventListener("focus", refreshEquipmentRecords);
+    window.addEventListener("ggf-equipment-updated", refreshEquipmentRecords);
+    window.addEventListener("storage", handleEquipmentStorageUpdate);
     return () => {
       cancelled = true;
+      window.removeEventListener("focus", refreshEquipmentRecords);
+      window.removeEventListener("ggf-equipment-updated", refreshEquipmentRecords);
+      window.removeEventListener("storage", handleEquipmentStorageUpdate);
     };
   }, [
     areaScope,
@@ -3524,6 +3631,65 @@ export default function DashboardPage() {
     refreshMasterDataMetadata,
     selectedDatasetYear,
   ]);
+
+  useEffect(() => {
+    if (!isAuthenticated || dashboardCalibrationYear === null) {
+      setDashboardCalibrationStatus(null);
+      return;
+    }
+
+    let cancelled = false;
+    const loadCalibrationStatus = async () => {
+      try {
+        const response = await fetch(
+          `/api/irrigation-calibration-status?year=${dashboardCalibrationYear}&includeAllAreas=true`,
+          { cache: "no-store" },
+        );
+        const result: unknown = await response.json();
+        if (!response.ok) {
+          const error =
+            result &&
+            typeof result === "object" &&
+            !Array.isArray(result) &&
+            "error" in result &&
+            typeof result.error === "string"
+              ? result.error
+              : "Gagal memuat status kalibrasi dashboard.";
+          throw new Error(error);
+        }
+        if (
+          !Array.isArray(result) ||
+          !result.every(isCalibrationEngineStatusRecord)
+        ) {
+          throw new Error("Format status kalibrasi dashboard tidak valid.");
+        }
+        if (!cancelled) {
+          setDashboardCalibrationStatus({
+            year: dashboardCalibrationYear,
+            records: result,
+          });
+        }
+      } catch (error) {
+        if (!cancelled) {
+          console.error("Gagal memuat status kalibrasi dashboard:", error);
+          setDashboardCalibrationStatus(null);
+        }
+      }
+    };
+
+    void loadCalibrationStatus();
+    window.addEventListener("focus", loadCalibrationStatus);
+    window.addEventListener("ggf-equipment-updated", loadCalibrationStatus);
+    window.addEventListener("ggf-master-data-updated", loadCalibrationStatus);
+    const refreshInterval = window.setInterval(loadCalibrationStatus, 60_000);
+    return () => {
+      cancelled = true;
+      window.removeEventListener("focus", loadCalibrationStatus);
+      window.removeEventListener("ggf-equipment-updated", loadCalibrationStatus);
+      window.removeEventListener("ggf-master-data-updated", loadCalibrationStatus);
+      window.clearInterval(refreshInterval);
+    };
+  }, [dashboardCalibrationYear, isAuthenticated, masterDataRefreshKey]);
 
   const saveEquipmentRecord = async (
     record: EquipmentRecord,
@@ -3695,6 +3861,44 @@ export default function DashboardPage() {
   };
 
   const visibleEquipmentRecords = equipmentRecords;
+  const selectedCalibrationStatus =
+    dashboardCalibrationYear !== null &&
+    dashboardCalibrationStatus?.year === dashboardCalibrationYear
+      ? dashboardCalibrationStatus.records
+      : null;
+  const calibrationSectionRecords =
+    selectedCalibrationStatus === null
+      ? visibleEquipmentRecords
+      : selectedCalibrationStatus.map((record) => {
+          const currentRecord = visibleEquipmentRecords.find(
+            (equipment) =>
+              equipment.type === "Engine" &&
+              equipment.code.trim().toUpperCase() ===
+                record.code.trim().toUpperCase(),
+          );
+          return {
+            ...(currentRecord ?? {
+              sheet: "EngineIrigasi",
+              type: "Engine",
+              row: record.sourceRow,
+              code: record.code,
+              group: record.group,
+              area: record.area,
+              status: "",
+              note: "",
+              fields: {},
+            }),
+            row: record.sourceRow,
+            code: record.code,
+            group: record.group,
+            area: record.area,
+            fields: {
+              ...(currentRecord?.fields ?? {}),
+              ...record.fields,
+              Kalibrasi: record.isCalibrated ? "Sudah" : "Belum",
+            },
+          };
+        });
   const interactiveAreas =
     isAuthenticated && areaScope && areaScope !== "PG1"
       ? [areaScope]
@@ -3773,18 +3977,18 @@ export default function DashboardPage() {
     );
   };
   const areaCalibrationRows = calibrationRows(
-    visibleEquipmentRecords,
+    calibrationSectionRecords,
     54,
     57,
   );
   const deepWellCalibrationRows = calibrationRows(
-    visibleEquipmentRecords,
+    calibrationSectionRecords,
     40,
     43,
     textCell("M38"),
   );
   const reservoirCalibrationRows = calibrationRows(
-    visibleEquipmentRecords,
+    calibrationSectionRecords,
     47,
     50,
     textCell("M45"),
@@ -3805,12 +4009,12 @@ export default function DashboardPage() {
       bars: areaPipeRows
         .filter(
           (row) =>
-            String(row[0]).toLowerCase() === area.toLowerCase() &&
+            String(row[0]).trim().toLowerCase() === area.toLowerCase() &&
             String(row[1]).trim(),
         )
         .map((row) => ({
           label: String(row[1]),
-          values: [3, 4, 5, 6].map((column) => Number(row[column]) || 0),
+          values: [3, 4, 5, 6].map((column) => pipeCount(row[column])),
         })),
     })),
     {
@@ -3824,7 +4028,7 @@ export default function DashboardPage() {
         )
         .map((row) => ({
           label: String(row[1]),
-          values: [3, 4, 5, 6].map((column) => Number(row[column]) || 0),
+          values: [3, 4, 5, 6].map((column) => pipeCount(row[column])),
         })),
     },
   ].filter((group) => group.bars.length > 0);
@@ -3870,7 +4074,7 @@ export default function DashboardPage() {
                 {datasetYears.map((year) => (
                   <option key={year} value={year}>
                     {year}
-                    {year === activeDatasetYear
+                    {year === currentDataYear
                       ? ` — ${masterDataT("activeDashboardData")}`
                       : ""}
                   </option>
@@ -4221,15 +4425,15 @@ export default function DashboardPage() {
                       summary.pipeCells ? String(summary.pipeCells.F1 ?? "") : textCell("I38"),
                       summary.pipeCells ? String(summary.pipeCells.G1 ?? "") : textCell("J38"),
                       summary.pipeCells ? String(summary.pipeCells.H1 ?? "") : textCell("K38"),
-                    ]}
+                    ].slice(1)}
                     rows={areaPipeRows.filter(
-                      (row) => String(row[0]).toLowerCase() === area.toLowerCase(),
-                    )}
+                      (row) =>
+                        String(row[0]).trim().toLowerCase() === area.toLowerCase(),
+                    ).map((row) => row.slice(1))}
                     compact
                     dense
                     pipeHeader
-                    mergeRepeatedFirstColumn
-                    columnWidths={["14%", "24%", "10%", "9%", "11%", "9%", "9%", "14%"]}
+                    columnWidths={["38%", "10%", "9%", "11%", "9%", "9%", "14%"]}
                   />
                 </div>
               ))}
@@ -4392,7 +4596,7 @@ export default function DashboardPage() {
       />
       <CalibrationDetailModal
         selection={isAuthenticated ? calibrationSelection : null}
-        records={visibleEquipmentRecords}
+        records={calibrationSectionRecords}
         onClose={() => setCalibrationSelection(null)}
         onSaveRecord={saveEquipmentRecord}
         onDeleteRecord={deleteEquipmentRecord}

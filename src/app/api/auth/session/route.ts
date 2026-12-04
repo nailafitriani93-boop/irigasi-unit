@@ -76,6 +76,9 @@ export async function GET() {
     const displayName =
       getLegacyDisplayNameForUsername(user?.username) ??
       (typeof user?.name === "string" ? user.name.trim() : "");
+    const hasMasterDataAccess =
+      user?.username.trim() === "100001" &&
+      user.role_name?.trim().toLowerCase() === "admin";
 
     if (!user || !areaScope || !displayName) {
       return NextResponse.json(
@@ -94,7 +97,11 @@ export async function GET() {
           gender: user.gender,
           roleId: user.role_id,
           roleName: user.role_name,
-          accessPages: normalizeAccessPages(user.access_pages),
+          accessPages: hasMasterDataAccess
+            ? [...new Set([...normalizeAccessPages(user.access_pages), "master-data"])]
+            : normalizeAccessPages(user.access_pages).filter(
+                (page) => page !== "master-data",
+              ),
           areaScope,
         },
       },

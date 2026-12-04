@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import type { PoolClient } from "pg";
 import { getAuthenticatedAreaScope } from "@/lib/areaAccess";
 import { ensureCalibrationArchiveTable } from "@/lib/calibrationArchive";
 import { db } from "@/lib/db";
@@ -16,15 +17,89 @@ export const dynamic = "force-dynamic";
 const MAX_FILE_SIZE = 25 * 1024 * 1024;
 const MAX_PARSED_DATA_SIZE = 20 * 1024 * 1024;
 
+async function deleteMasterDataYear(client: PoolClient, year: number) {
+  const activeVersion = await client.query<{ is_active: boolean }>(
+    `SELECT EXISTS (
+       SELECT 1
+       FROM public.irrigation_master_data_versions
+       WHERE dataset_year = $1 AND is_active = TRUE
+     ) AS is_active`,
+    [year],
+  );
+  if (activeVersion.rows[0]?.is_active) {
+    await client.query(
+      `DELETE FROM public.equipment
+       WHERE source_sheet IN ('EngineIrigasi', 'IrigatorIrigasi', 'PipaIrigasi')`,
+    );
+    await client.query(
+      `DELETE FROM public.irrigation_equipment
+       WHERE sheet = 'PipaIrigasi'`,
+    );
+  }
+
+  await client.query(
+    `DELETE FROM public.irrigation_calibrations
+     WHERE calibration_date >= make_date($1, 1, 1)
+       AND calibration_date < make_date($1 + 1, 1, 1)`,
+    [year],
+  );
+  await client.query(
+    `DELETE FROM public.irrigation_calibration_year_archives
+     WHERE archive_year = $1 OR reset_year = $1`,
+    [year],
+  );
+  await client.query(
+    `DELETE FROM public.irrigation_master_data_versions
+     WHERE dataset_year = $1`,
+    [year],
+  );
+}
+
 export async function GET() {
   try {
     const access = await getAuthenticatedAreaScope();
     const versions = await getMasterDataVersions();
     const activeVersion = versions.find((version) => version.is_active);
+    let archives: {
+      archive_year: number;
+      reset_year: number;
+      archived_at: string;
+      engine_count: number;
+      calibration_count: number;
+    }[] = [];
+    if (access) {
+      await ensureCalibrationArchiveTable();
+      const archiveResult = await db.query<{
+        archive_year: number;
+        reset_year: number;
+        archived_at: string;
+        engine_count: number;
+        calibration_count: number;
+      }>(
+        `SELECT
+           archive_year,
+           reset_year,
+           archived_at::text AS archived_at,
+           CASE
+             WHEN jsonb_typeof(status_records) = 'array'
+               THEN jsonb_array_length(status_records)
+             ELSE 0
+           END AS engine_count,
+           CASE
+             WHEN jsonb_typeof(calibration_records) = 'array'
+               THEN jsonb_array_length(calibration_records)
+             ELSE 0
+           END AS calibration_count
+         FROM public.irrigation_calibration_year_archives
+         ORDER BY archived_at DESC, archive_year DESC`,
+      );
+      archives = archiveResult.rows;
+    }
     return NextResponse.json(
       {
         activeYear: activeVersion?.dataset_year ?? null,
         versions: access ? versions : [],
+        archives,
       },
       { headers: { "Cache-Control": "no-store" } },
     );
@@ -143,6 +218,19 @@ export async function POST(request: Request) {
     try {
       await client.query("BEGIN");
       await client.query("SELECT pg_advisory_xact_lock($1)", [827341924]);
+      const activeMaster = await client.query<{ has_active: boolean }>(
+        `SELECT EXISTS (
+           SELECT 1
+           FROM public.irrigation_master_data_versions
+           WHERE is_active = TRUE
+         ) AS has_active`,
+      );
+      if (!activeMaster.rows[0]?.has_active) {
+        await client.query(
+          `DELETE FROM public.irrigation_equipment
+           WHERE sheet = 'PipaIrigasi'`,
+        );
+      }
       const revisionResult = await client.query<{ revision: number }>(
         `SELECT COALESCE(MAX(revision), 0) + 1 AS revision
          FROM public.irrigation_master_data_versions
@@ -212,6 +300,137 @@ export async function POST(request: Request) {
     return NextResponse.json(
       { error: "Gagal menyimpan data master. Periksa file dan koneksi database." },
       { status: 500 },
+    );
+  }
+}
+
+export async function DELETE(request: Request) {
+  try {
+    const access = await getAuthenticatedAreaScope();
+    if (!access) {
+      return NextResponse.json(
+        { error: "Autentikasi diperlukan." },
+        { status: 401 },
+      );
+    }
+    if (access.areaScope !== "PG1") {
+      return NextResponse.json(
+        { error: "Hanya Admin dan pengguna PG1 yang dapat menghapus data master." },
+        { status: 403 },
+      );
+    }
+
+    const searchParams = new URL(request.url).searchParams;
+    const archiveYear = searchParams.get("archiveYear");
+    if (archiveYear !== null) {
+      if (
+        searchParams.has("id") ||
+        !/^\d{4}$/.test(archiveYear) ||
+        Number(archiveYear) < 2000 ||
+        Number(archiveYear) > 2100
+      ) {
+        return NextResponse.json(
+          { error: "Tahun arsip data master tidak valid." },
+          { status: 400 },
+        );
+      }
+
+      await ensureMasterDataTable();
+      await ensureCalibrationArchiveTable();
+      const client = await db.connect();
+      try {
+        await client.query("BEGIN");
+        await client.query("SELECT pg_advisory_xact_lock($1)", [827341924]);
+        const archiveResult = await client.query(
+          `SELECT archive_year
+           FROM public.irrigation_calibration_year_archives
+           WHERE archive_year = $1
+           FOR UPDATE`,
+          [Number(archiveYear)],
+        );
+        if (archiveResult.rowCount !== 1) {
+          await client.query("ROLLBACK");
+          return NextResponse.json(
+            { error: "Arsip data reset tidak ditemukan." },
+            { status: 404 },
+          );
+        }
+        await client.query(
+          `DELETE FROM public.irrigation_calibration_year_archives
+           WHERE archive_year = $1`,
+          [Number(archiveYear)],
+        );
+        await client.query("COMMIT");
+        return NextResponse.json(
+          { deleted: true, archiveYear: Number(archiveYear) },
+          { headers: { "Cache-Control": "no-store" } },
+        );
+      } catch (error) {
+        await client.query("ROLLBACK");
+        throw error;
+      } finally {
+        client.release();
+      }
+    }
+
+    const id = searchParams.get("id");
+    if (!id || !/^[1-9]\d*$/.test(id)) {
+      return NextResponse.json(
+        { error: "ID data Master Data tidak valid." },
+        { status: 400 },
+      );
+    }
+
+    await ensureMasterDataTable();
+    await ensureCalibrationArchiveTable();
+    const client = await db.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query("SELECT pg_advisory_xact_lock($1)", [827341924]);
+      const versionResult = await client.query<{
+        dataset_year: number;
+        is_active: boolean;
+      }>(
+        `SELECT dataset_year, is_active
+         FROM public.irrigation_master_data_versions
+         WHERE id = $1
+         FOR UPDATE`,
+        [id],
+      );
+      const version = versionResult.rows[0];
+      if (!version) {
+        await client.query("ROLLBACK");
+        return NextResponse.json(
+          { error: "Data Master Data tidak ditemukan." },
+          { status: 404 },
+        );
+      }
+
+      if (version.is_active) {
+        await deleteMasterDataYear(client, version.dataset_year);
+      } else {
+        await client.query(
+          `DELETE FROM public.irrigation_master_data_versions
+           WHERE id = $1 AND is_active = FALSE`,
+          [id],
+        );
+      }
+      await client.query("COMMIT");
+      return NextResponse.json(
+        { deleted: true, year: version.dataset_year },
+        { headers: { "Cache-Control": "no-store" } },
+      );
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally {
+      client.release();
+    }
+  } catch (error) {
+    console.error("DELETE /api/master-data:", error);
+    return NextResponse.json(
+      { error: "Gagal menghapus data Master Data." },
+      { status: 500, headers: { "Cache-Control": "no-store" } },
     );
   }
 }
