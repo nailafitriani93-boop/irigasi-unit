@@ -18,24 +18,25 @@ const MAX_FILE_SIZE = 25 * 1024 * 1024;
 const MAX_PARSED_DATA_SIZE = 20 * 1024 * 1024;
 
 async function deleteMasterDataYear(client: PoolClient, year: number) {
-  const activeVersion = await client.query<{ is_active: boolean }>(
-    `SELECT EXISTS (
-       SELECT 1
-       FROM public.irrigation_master_data_versions
-       WHERE dataset_year = $1 AND is_active = TRUE
-     ) AS is_active`,
+  const archiveResult = await client.query<{ reset_year: number }>(
+    `SELECT reset_year
+     FROM public.irrigation_calibration_year_archives
+     WHERE archive_year = $1
+     FOR UPDATE`,
     [year],
   );
-  if (activeVersion.rows[0]?.is_active) {
-    await client.query(
-      `DELETE FROM public.equipment
-       WHERE source_sheet IN ('EngineIrigasi', 'IrigatorIrigasi', 'PipaIrigasi')`,
-    );
-    await client.query(
-      `DELETE FROM public.irrigation_equipment
-       WHERE sheet = 'PipaIrigasi'`,
-    );
-  }
+  const yearsToDelete = Array.from(
+    new Set([year, ...archiveResult.rows.map((archive) => archive.reset_year)]),
+  );
+
+  await client.query(
+    `DELETE FROM public.equipment
+     WHERE source_sheet IN ('EngineIrigasi', 'IrigatorIrigasi', 'PipaIrigasi')`,
+  );
+  await client.query(
+    `DELETE FROM public.irrigation_equipment
+     WHERE sheet = 'PipaIrigasi'`,
+  );
 
   await client.query(
     `DELETE FROM public.irrigation_calibrations
@@ -43,15 +44,84 @@ async function deleteMasterDataYear(client: PoolClient, year: number) {
        AND calibration_date < make_date($1 + 1, 1, 1)`,
     [year],
   );
+  for (const resetYear of yearsToDelete) {
+    if (resetYear === year) continue;
+    await client.query(
+      `DELETE FROM public.irrigation_calibrations
+       WHERE calibration_date >= make_date($1, 1, 1)
+         AND calibration_date < make_date($1 + 1, 1, 1)`,
+      [resetYear],
+    );
+  }
   await client.query(
     `DELETE FROM public.irrigation_calibration_year_archives
-     WHERE archive_year = $1 OR reset_year = $1`,
+     WHERE archive_year = $1`,
+    [year],
+  );
+  await client.query(
+    `UPDATE public.irrigation_calibration_year_archives
+     SET reset_applied = FALSE
+     WHERE reset_year = $1 AND reset_applied = TRUE`,
     [year],
   );
   await client.query(
     `DELETE FROM public.irrigation_master_data_versions
      WHERE dataset_year = $1`,
     [year],
+  );
+}
+
+async function deleteArchivedMasterDataYear(client: PoolClient, year: number) {
+  const archiveResult = await client.query<{
+    archive_year: number;
+    reset_year: number;
+  }>(
+    `SELECT archive_year, reset_year
+     FROM public.irrigation_calibration_year_archives
+     WHERE archive_year = $1 OR reset_year = $1
+     FOR UPDATE`,
+    [year],
+  );
+  const affectedYears = Array.from(
+    new Set([
+      year,
+      ...archiveResult.rows.flatMap((archive) => [
+        archive.archive_year,
+        archive.reset_year,
+      ]),
+    ]),
+  );
+
+  for (const affectedYear of affectedYears) {
+    const activeVersion = await client.query<{ exists: boolean }>(
+    `SELECT EXISTS (
+       SELECT 1
+       FROM public.irrigation_master_data_versions
+       WHERE dataset_year = $1 AND is_active = TRUE
+     ) AS exists`,
+      [affectedYear],
+    );
+    if (!activeVersion.rows[0]?.exists) {
+      await client.query(
+        `DELETE FROM public.irrigation_calibrations
+         WHERE calibration_date >= make_date($1, 1, 1)
+           AND calibration_date < make_date($1 + 1, 1, 1)`,
+        [affectedYear],
+      );
+    }
+  }
+
+  await client.query(
+    `DELETE FROM public.irrigation_calibration_year_archives
+     WHERE archive_year = ANY($1::integer[])
+        OR reset_year = ANY($1::integer[])`,
+    [affectedYears],
+  );
+  await client.query(
+    `DELETE FROM public.irrigation_master_data_versions
+     WHERE dataset_year = ANY($1::integer[])
+       AND is_active = FALSE`,
+    [affectedYears],
   );
 }
 
@@ -355,11 +425,7 @@ export async function DELETE(request: Request) {
             { status: 404 },
           );
         }
-        await client.query(
-          `DELETE FROM public.irrigation_calibration_year_archives
-           WHERE archive_year = $1`,
-          [Number(archiveYear)],
-        );
+        await deleteArchivedMasterDataYear(client, Number(archiveYear));
         await client.query("COMMIT");
         return NextResponse.json(
           { deleted: true, archiveYear: Number(archiveYear) },
@@ -409,11 +475,7 @@ export async function DELETE(request: Request) {
       if (version.is_active) {
         await deleteMasterDataYear(client, version.dataset_year);
       } else {
-        await client.query(
-          `DELETE FROM public.irrigation_master_data_versions
-           WHERE id = $1 AND is_active = FALSE`,
-          [id],
-        );
+        await deleteArchivedMasterDataYear(client, version.dataset_year);
       }
       await client.query("COMMIT");
       return NextResponse.json(

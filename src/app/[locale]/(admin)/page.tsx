@@ -111,6 +111,7 @@ function isDashboardSummary(value: unknown): value is DashboardSummary {
 const EQUIPMENT_STORAGE_KEY = "irrigation-equipment-records";
 const CALIBRATION_STATUS_YEAR_KEY = "irrigation-calibration-status-year";
 const CALIBRATION_STATUS_YEAR_EVENT = "ggf-calibration-status-year-changed";
+const MASTER_DATA_UPDATED_STORAGE_KEY = "irrigation-master-data-updated-at";
 
 function isCalibrationEngineStatusRecord(
   value: unknown,
@@ -257,6 +258,53 @@ function getRecordStatusField(record: EquipmentRecord) {
 
 function getRecordCodeField(record: EquipmentRecord) {
   return record.type === "Engine" ? "Kode Engine" : "Kode Irigator";
+}
+
+function orderedEquipmentDetailFields(record: EquipmentRecord) {
+  const fieldOrder =
+    record.sheet === "EngineIrigasi"
+      ? [
+          "Kode Engine",
+          "Tipe Engine",
+          "Area",
+          "Sumber Air",
+          "Kondisi Engine",
+          "Grade",
+          "Kalibrasi",
+          "Kapasitas Tanki",
+          "Tahun Perolehan",
+          "HM",
+          "RPM",
+          "Ampere/Charge",
+          "Thermal indicator",
+          "Keterangan",
+        ]
+      : record.sheet === "IrigatorIrigasi"
+        ? [
+            "Kode Irigator",
+            "Tipe Irigator",
+            "Area",
+            "Kondisi Irigator",
+            "Grade",
+            "Tahun Perolehan",
+            "Panjang PE",
+            "Kecepatan Maksimal",
+            "Presure gauge",
+            "Speed controller",
+          ]
+        : [];
+
+  return Object.entries(record.fields)
+    .map(([field, value], index) => ({ field, value, index }))
+    .sort((first, second) => {
+      const firstOrder = fieldOrder.indexOf(first.field.trim());
+      const secondOrder = fieldOrder.indexOf(second.field.trim());
+      return (
+        (firstOrder < 0 ? fieldOrder.length : firstOrder) -
+          (secondOrder < 0 ? fieldOrder.length : secondOrder) ||
+        first.index - second.index
+      );
+    });
 }
 
 function readinessRows(
@@ -2713,7 +2761,8 @@ function EquipmentDetailTable({
                 </h4>
               </div>
               <dl className="grid grid-cols-1 gap-3 p-5 sm:grid-cols-2 sm:p-7">
-                {Object.entries(viewingRecord.fields).map(([field, value]) => (
+                {orderedEquipmentDetailFields(viewingRecord).map(
+                  ({ field, value }) => (
                   <div
                     key={field}
                     className="rounded-xl border border-[#e5ebe7] bg-[#fcfdfc] px-3 py-2.5 dark:border-gray-700 dark:bg-gray-800"
@@ -2725,7 +2774,8 @@ function EquipmentDetailTable({
                       {value?.trim() || "—"}
                     </dd>
                   </div>
-                ))}
+                  ),
+                )}
               </dl>
             </div>
         </Modal>
@@ -3296,7 +3346,13 @@ export default function DashboardPage() {
 
   useEffect(() => {
     void refreshMasterDataMetadata();
+    const handleStorageUpdate = (event: StorageEvent) => {
+      if (event.key === MASTER_DATA_UPDATED_STORAGE_KEY) {
+        void refreshMasterDataMetadata();
+      }
+    };
     window.addEventListener("focus", refreshMasterDataMetadata);
+    window.addEventListener("storage", handleStorageUpdate);
     window.addEventListener(
       "ggf-master-data-updated",
       refreshMasterDataMetadata,
@@ -3307,6 +3363,7 @@ export default function DashboardPage() {
     );
     return () => {
       window.removeEventListener("focus", refreshMasterDataMetadata);
+      window.removeEventListener("storage", handleStorageUpdate);
       window.removeEventListener(
         "ggf-master-data-updated",
         refreshMasterDataMetadata,

@@ -111,9 +111,9 @@ export async function GET() {
     const years = new Set<number>(masterYears);
     const resetYears = new Set<number>();
     const resetAvailableYears = new Set<number>();
-    for (const row of calibrationYears.rows) {
-      years.add(row.calibration_year);
-    }
+    const archivedYears = new Set(
+      archives.rows.map((archive) => archive.archive_year),
+    );
     for (const row of archives.rows) {
       years.add(row.archive_year);
       if (row.reset_applied) {
@@ -121,10 +121,23 @@ export async function GET() {
         resetYears.add(row.reset_year);
       }
     }
-    if (activeMasterYear !== null) years.add(activeMasterYear);
+    for (const row of calibrationYears.rows) {
+      if (
+        !archivedYears.has(row.calibration_year) &&
+        (masterYears.has(row.calibration_year) ||
+          resetYears.has(row.calibration_year))
+      ) {
+        resetAvailableYears.add(row.calibration_year);
+      }
+    }
+    if (activeMasterYear !== null) {
+      years.add(activeMasterYear);
+      if (!archivedYears.has(activeMasterYear)) {
+        resetAvailableYears.add(activeMasterYear);
+      }
+    }
     const defaultYear =
       years.size > 0 ? Math.max(...years) : null;
-    if (defaultYear !== null) resetAvailableYears.add(defaultYear);
 
     return NextResponse.json(
       {
@@ -199,29 +212,17 @@ export async function POST(request: Request) {
     }
 
     const archiveYear = body.year;
-    const latestYear = await client.query<{ year: number | null }>(
-      `SELECT MAX(year_value)::integer AS year
-       FROM (
-         SELECT dataset_year AS year_value
-         FROM public.irrigation_master_data_versions
-         UNION ALL
-         SELECT EXTRACT(YEAR FROM calibration_date)::integer
-         FROM public.irrigation_calibrations
-         UNION ALL
-         SELECT archive_year
-         FROM public.irrigation_calibration_year_archives
-         UNION ALL
-         SELECT reset_year
-         FROM public.irrigation_calibration_year_archives
-         WHERE reset_applied = TRUE
-       ) AS available_years`,
+    const archivedYear = await client.query(
+      `SELECT 1
+       FROM public.irrigation_calibration_year_archives
+       WHERE archive_year = $1
+       LIMIT 1`,
+      [archiveYear],
     );
-    const currentYear =
-      latestYear.rows[0]?.year ?? masterData.dataset_year;
-    if (archiveYear !== currentYear) {
+    if (archivedYear.rowCount) {
       await client.query("ROLLBACK");
       return NextResponse.json(
-        { error: `Hanya data tahun berjalan ${currentYear} yang dapat direset.` },
+        { error: `Data tahun ${archiveYear} sudah diarsipkan dan tidak dapat direset.` },
         { status: 409 },
       );
     }

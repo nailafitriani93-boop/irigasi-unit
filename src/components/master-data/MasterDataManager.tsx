@@ -40,6 +40,8 @@ type MasterDataResponse = {
   archives: MasterDataResetArchive[];
 };
 
+const MASTER_DATA_UPDATED_STORAGE_KEY = "irrigation-master-data-updated-at";
+
 function isMasterDataResponse(value: unknown): value is MasterDataResponse {
   return (
     typeof value === "object" &&
@@ -266,6 +268,10 @@ export default function MasterDataManager() {
         ),
       );
       await loadVersions();
+      window.localStorage.setItem(
+        MASTER_DATA_UPDATED_STORAGE_KEY,
+        String(Date.now()),
+      );
       window.dispatchEvent(new Event("ggf-master-data-updated"));
     } catch (deleteError) {
       console.error("Gagal menghapus arsip data master:", deleteError);
@@ -319,6 +325,10 @@ export default function MasterDataManager() {
         }),
       );
       await loadVersions();
+      window.localStorage.setItem(
+        MASTER_DATA_UPDATED_STORAGE_KEY,
+        String(Date.now()),
+      );
       window.dispatchEvent(new Event("ggf-master-data-updated"));
     } catch (deleteError) {
       console.error("Gagal menghapus arsip reset data master:", deleteError);

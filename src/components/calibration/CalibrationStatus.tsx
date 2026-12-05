@@ -45,6 +45,7 @@ type StatusFilter = "calibrated" | "not-calibrated";
 
 const CALIBRATION_STATUS_YEAR_KEY = "irrigation-calibration-status-year";
 const CALIBRATION_STATUS_YEAR_EVENT = "ggf-calibration-status-year-changed";
+const MASTER_DATA_UPDATED_STORAGE_KEY = "irrigation-master-data-updated-at";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -232,13 +233,22 @@ export default function CalibrationStatus() {
 
     void loadArchiveYears();
     const handleMasterDataUpdate = () => void loadArchiveYears();
+    const handleStorageUpdate = (event: StorageEvent) => {
+      if (event.key === MASTER_DATA_UPDATED_STORAGE_KEY) {
+        handleMasterDataUpdate();
+      }
+    };
     window.addEventListener("ggf-master-data-updated", handleMasterDataUpdate);
+    window.addEventListener("storage", handleStorageUpdate);
     window.addEventListener("focus", handleMasterDataUpdate);
+    document.addEventListener("visibilitychange", handleMasterDataUpdate);
 
     return () => {
       cancelled = true;
       window.removeEventListener("ggf-master-data-updated", handleMasterDataUpdate);
+      window.removeEventListener("storage", handleStorageUpdate);
       window.removeEventListener("focus", handleMasterDataUpdate);
+      document.removeEventListener("visibilitychange", handleMasterDataUpdate);
     };
   }, [t]);
 
@@ -397,8 +407,9 @@ export default function CalibrationStatus() {
       setSelectedYear(resetYear);
       persistCalibrationStatusYear(resetYear);
       setArchiveYears((years) =>
-        [...new Set([resetYear, archivedYear, ...years])]
-          .sort((a, b) => b - a),
+        [...new Set([resetYear, archivedYear, ...years])].sort(
+          (a, b) => b - a,
+        ),
       );
       setResetYears((years) =>
         [...new Set([resetYear, ...years.filter((year) => year !== archiveYear)])]
